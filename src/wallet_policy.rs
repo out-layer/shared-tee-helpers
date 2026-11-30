@@ -1379,8 +1379,10 @@ pub struct Approval {
     /// The policy is changed only with these approvers' quorum: every later
     /// `store_wallet_policy` — including one that clears this flag — and every
     /// delete waits for `threshold` votes over [`Op::PolicyUpdate`]. The owner
-    /// alone can set it (a tightening) and cannot clear it. Freezing is not a
-    /// policy write and stays the owner's. See [`lock_is_satisfiable`].
+    /// alone can set it (a tightening) and cannot clear it. The contract's
+    /// freeze is not a policy write and stays the owner's; the policy's own
+    /// `frozen` is, and waits for the quorum like any write. See
+    /// [`lock_is_satisfiable`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<bool>,
     /// Op types exempt from the approval trigger (e.g. quote-driven flows that
