@@ -203,7 +203,7 @@ mod tests {
             (Op::PaymentCheck { amount: s("1"), token: s(USDT) }, "payment_check"),
             (Op::Auth { purpose: s("bearer"), seed: s("x"), vault_id: None, key_hash: None }, "auth"),
             (
-                Op::PolicyUpdate { wallet_pubkey: s("ed25519:x"), policy_hash: s("00"), version: 1, locked: true, caller: s("alice.near") },
+                Op::PolicyUpdate { wallet_pubkey: s("ed25519:x"), policy_hash: s("00"), version: 1, locked: true, unfreeze: false, replaces_updated_at: s("0"), caller: s("alice.near") },
                 "policy_update",
             ),
         ];

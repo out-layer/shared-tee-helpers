@@ -630,18 +630,32 @@ pub enum Op {
     /// What the current policy's approvers vote on: the wallet, the sha256 of the
     /// NEW policy's canonical plaintext ([`policy_canonical_hash`]), the version
     /// the contract will store it under (the current one plus one), the new
-    /// policy's own `locked` flag, and the NEAR account that will send
-    /// `store_wallet_policy`. The keystore recomputes every field from the blob
-    /// and the chain, so approvers approve exactly what lands in the contract.
+    /// policy's own `locked` flag, whether the write also lifts the contract's
+    /// freeze (`unfreeze`), and the NEAR account that will send
+    /// `store_wallet_policy`. The keystore recomputes every field from the blob,
+    /// the chain and the request, so approvers approve exactly what lands in the
+    /// contract.
+    ///
+    /// `unfreeze` is how a locked wallet's freeze is lifted: the contract does
+    /// not lift it for the owner's account alone, and a write that keeps the
+    /// lock lifts it only when its quorum voted for that.
+    ///
+    /// `replaces_updated_at` is the `updated_at` (nanoseconds, decimal) of the
+    /// entry the change replaces, as the chain holds it: the votes are on that
+    /// state of the wallet. Any write or freeze changes it, so votes cast before
+    /// one never count after it — a vote for a version ahead of the next one
+    /// included, whatever its `valid_until`.
     ///
     /// Not an artifact: nothing is signed FROM it. The keystore's `sign-policy`
     /// verifies the votes over its `request_hash` and then signs the contract's
-    /// own `store_wallet_policy:v2:…` message; `wallet/sign` refuses it outright.
+    /// own `store_wallet_policy:v3:…` message; `wallet/sign` refuses it outright.
     PolicyUpdate {
         wallet_pubkey: String,
         policy_hash: String,
         version: u64,
         locked: bool,
+        unfreeze: bool,
+        replaces_updated_at: String,
         caller: String,
     },
 }
@@ -727,6 +741,44 @@ pub fn lock_is_satisfiable(policy: &Policy) -> Result<(), String> {
         );
     }
     quorum_is_reachable(approval, "approval.locked", "this lock could never be lifted")
+}
+
+/// Whether a locked policy keeps its controller out of its approvers.
+///
+/// A lock guards the wallet against its controller's own key: the policy, its
+/// unlock and the controller's exit then need the approvers' quorum. The
+/// controller's key also makes the agent's key again, so it can start any
+/// operation the policy allows. A vote by that key would let it approve its own
+/// operations above the threshold, lift the lock and approve its own exit, so a
+/// locked policy that names the controller among its approvers is refused. Which
+/// keys an approver's account holds is the owner's to choose. A policy that is
+/// not locked passes: there the controller decides alone anyway.
+/// Checked where the controller is known — the coordinator's and the keystore's
+/// `sign-policy`, with the account that will store the policy.
+pub fn lock_excludes_controller(policy: &Policy, controller: &str) -> Result<(), String> {
+    let Some(approval) = policy.approval.as_ref() else {
+        return Ok(());
+    };
+    if !approval.locked.unwrap_or(false) {
+        return Ok(());
+    }
+    let controller = controller.trim();
+    let named = approval
+        .approvers
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|a| a.id.as_deref().map(str::trim))
+        .any(|id| id == controller);
+    if named {
+        return Err(format!(
+            "approval.locked cannot hold with {controller} among its approvers: the lock guards \
+             against the key of {controller}, the account that stores this policy, and that key \
+             would approve its own operations, lift the lock and approve its own exit. Name \
+             approvers other than {controller}"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the approval block names a quorum somebody can meet: a threshold of
@@ -1379,9 +1431,12 @@ pub struct Approval {
     /// The policy is changed only with these approvers' quorum: every later
     /// `store_wallet_policy` — including one that clears this flag — and every
     /// delete waits for `threshold` votes over [`Op::PolicyUpdate`]. The owner
-    /// alone can set it (a tightening) and cannot clear it. The contract's
-    /// freeze is not a policy write and stays the owner's; the policy's own
-    /// `frozen` is, and waits for the quorum like any write. See
+    /// alone can set it (a tightening) and cannot clear it, and is none of the
+    /// approvers ([`lock_excludes_controller`]). The contract's freeze is not a
+    /// policy write: the owner sets it alone, and while the policy is locked
+    /// only a write the quorum approved with [`Op::PolicyUpdate`]'s `unfreeze`
+    /// lifts it. The policy's own
+    /// `frozen` is a policy write and waits for the quorum like any. See
     /// [`lock_is_satisfiable`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<bool>,
@@ -4216,6 +4271,8 @@ mod tests {
             policy_hash: "cd".repeat(32),
             version: 3,
             locked: true,
+            unfreeze: true,
+            replaces_updated_at: "1800000000123456789".into(),
             caller: "alice.near".into(),
         }
     }
@@ -4227,11 +4284,11 @@ mod tests {
         let op = policy_update_op();
         assert_eq!(
             canonical_json(&op),
-            r#"{"caller":"alice.near","kind":"policy_update","locked":true,"policy_hash":"PH","version":3,"wallet_pubkey":"ed25519:WP"}"#
+            r#"{"caller":"alice.near","kind":"policy_update","locked":true,"policy_hash":"PH","replaces_updated_at":"1800000000123456789","unfreeze":true,"version":3,"wallet_pubkey":"ed25519:WP"}"#
                 .replace("PH", &"cd".repeat(32))
                 .replace("WP", &"ab".repeat(32))
         );
-        assert_eq!(request_hash(&op), "4105c17077e67e1408f31573d60d65ca0b93c0f512e11aef4992ed900f4ba249");
+        assert_eq!(request_hash(&op), "1cfa2f597ded00383d4b29be386b39604cc892450f822a6305de6ed6fbdfcd81");
         let reparsed: Op = serde_json::from_str(&canonical_json(&op)).unwrap();
         assert_eq!(reparsed, op);
     }
@@ -4319,6 +4376,35 @@ mod tests {
         // One voter listed twice is one voter.
         assert!(err(json!({ "approval": { "locked": true, "threshold": 2, "approvers": [{"id": "a"}, {"id": "a"}, {"id": " a "}] } })).contains("only 1 distinct"));
         assert!(ok(json!({ "approval": { "locked": true, "threshold": 2, "approvers": [{"id": "a"}, {"id": "a"}, {"id": "b"}] } })).is_ok());
+    }
+
+    #[test]
+    fn a_lock_keeps_its_controller_out_of_its_approvers() {
+        let check = |v: serde_json::Value| lock_excludes_controller(&policy_from(v), "owner.testnet");
+        assert!(check(json!({})).is_ok());
+        assert!(
+            check(json!({ "approval": { "threshold": 1, "approvers": [{"id": "owner.testnet"}] } })).is_ok(),
+            "not locked: the controller decides alone anyway"
+        );
+        assert!(check(json!({ "approval": { "locked": true, "threshold": 1, "approvers": [{"id": "x.testnet"}] } })).is_ok());
+        for approvers in [
+            json!([{"id": "owner.testnet"}]),
+            json!([{"id": "x.testnet"}, {"id": " owner.testnet ", "pubkey": "ed25519:abc"}]),
+        ] {
+            let err = check(json!({ "approval": { "locked": true, "threshold": 1, "approvers": approvers } }))
+                .expect_err("the controller among a lock's approvers");
+            assert!(err.contains("owner.testnet") && err.contains("approvers other than"), "{err}");
+        }
+        // Any other account is the owner's choice, a sub-account of the controller included.
+        for other in ["x.owner.testnet", "notowner.testnet"] {
+            assert!(check(json!({ "approval": { "locked": true, "threshold": 1, "approvers": [{"id": other}] } })).is_ok(), "{other}");
+        }
+        // The controller is named by the caller, trimmed like an approver id.
+        assert!(lock_excludes_controller(
+            &policy_from(json!({ "approval": { "locked": true, "threshold": 1, "approvers": [{"id": "owner.testnet"}] } })),
+            " owner.testnet "
+        )
+        .is_err());
     }
 
     /// A lock does not hold next to raw signing on the NEAR key.
