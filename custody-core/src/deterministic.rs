@@ -7,20 +7,22 @@
 //! state are what the address commits to.
 //!
 //! The state here is the two-key contract's `State::new(pair)`: signatures on,
-//! sub-wallet 0, the pair, the contract's default timeout, no nonce yet, no
+//! sub-wallet 0, the pair of key hashes, the contract's default timeout, no nonce yet, no
 //! extension. So an account whose address is [`deterministic_account`] of a
 //! pair was created as a fresh wallet contract of that pair and nothing else:
 //! no extension in its first state, no other signer. That is what the setup
 //! takes such an account for. What the account holds later is read from the
 //! chain by `admit`, as for every wallet contract.
 //!
-//! The bytes are held to the fork's own `State` and to near-kit's
-//! `derive_deterministic_account_id` by `vectors/deterministic.json`, which
-//! includes a wallet contract created this way on testnet.
+//! The state's bytes are held to the fork's own `State` by a test. The
+//! address formula (keccak of the `StateInit`'s Borsh) is held to the chain by
+//! `vectors/deterministic.json`, whose last case is an account that exists on
+//! testnet under another build: it checks the framing, not this standard's
+//! state.
 
 use sha3::{Digest, Keccak256};
 
-use crate::halves::PublicKeyPair;
+use crate::halves::KeyHashPair;
 
 /// The two-key contract's default timeout, in seconds: what `State::new`
 /// writes, the same as `w_init`. A request still carries
@@ -31,7 +33,7 @@ pub const CONTRACT_DEFAULT_TIMEOUT_SECS: u32 = 3600;
 const STATE_KEY: &[u8] = b"";
 
 /// The Borsh of the two-key contract's `State::new(pair)`.
-pub fn state_bytes(pair: &PublicKeyPair) -> Vec<u8> {
+pub fn state_bytes(pair: &KeyHashPair) -> Vec<u8> {
     let mut out = Vec::with_capacity(93);
     out.push(1); // signature_enabled
     out.extend_from_slice(&0u32.to_le_bytes()); // subwallet_id
@@ -47,7 +49,7 @@ pub fn state_bytes(pair: &PublicKeyPair) -> Vec<u8> {
 
 /// The Borsh of `StateInit::V1 { code: CodeHash(code_hash), data: { "": state } }`:
 /// the bytes the address is the hash of, and the `state_init` of the action.
-pub fn state_init_bytes(code_hash: &[u8; 32], pair: &PublicKeyPair) -> Vec<u8> {
+pub fn state_init_bytes(code_hash: &[u8; 32], pair: &KeyHashPair) -> Vec<u8> {
     let state = state_bytes(pair);
     let mut out = Vec::with_capacity(46 + state.len());
     out.push(0); // StateInit::V1
@@ -63,7 +65,7 @@ pub fn state_init_bytes(code_hash: &[u8; 32], pair: &PublicKeyPair) -> Vec<u8> {
 
 /// The `0s` account of a fresh wallet contract of `pair` on the build
 /// `code_hash`.
-pub fn deterministic_account(code_hash: &[u8; 32], pair: &PublicKeyPair) -> String {
+pub fn deterministic_account(code_hash: &[u8; 32], pair: &KeyHashPair) -> String {
     let hash: [u8; 32] = Keccak256::digest(state_init_bytes(code_hash, pair)).into();
     format!("0s{}", hex::encode(&hash[12..]))
 }
@@ -75,6 +77,7 @@ mod tests {
     #[derive(serde::Deserialize)]
     struct Case {
         name: String,
+        code_hash_hex: String,
         pair: String,
         state: String,
         state_init: String,
@@ -82,7 +85,6 @@ mod tests {
     }
     #[derive(serde::Deserialize)]
     struct Vectors {
-        code_hash_hex: String,
         cases: Vec<Case>,
     }
 
@@ -90,14 +92,18 @@ mod tests {
         serde_json::from_str(include_str!("../vectors/deterministic.json")).expect("the vector file")
     }
 
-    /// The pair as bytes: the live account's are random bytes, not points.
-    fn raw(pair: &str) -> PublicKeyPair {
+    /// The pair as bytes.
+    fn raw(pair: &str) -> KeyHashPair {
         let bytes: [u8; 64] = crate::text::hex(pair).expect("64 bytes in hex");
-        PublicKeyPair { agent: bytes[..32].try_into().unwrap(), tee: bytes[32..].try_into().unwrap() }
+        KeyHashPair { agent: bytes[..32].try_into().unwrap(), tee: bytes[32..].try_into().unwrap() }
+    }
+
+    fn code_hash_of(case: &Case) -> [u8; 32] {
+        crate::text::hex(&case.code_hash_hex).expect("32 bytes in hex")
     }
 
     fn code_hash() -> [u8; 32] {
-        crate::text::hex(&vectors().code_hash_hex).expect("32 bytes in hex")
+        code_hash_of(&vectors().cases[0])
     }
 
     #[test]
@@ -107,20 +113,21 @@ mod tests {
         for case in &v.cases {
             let pair = raw(&case.pair);
             assert_eq!(hex::encode(state_bytes(&pair)), case.state, "{}: state", case.name);
-            assert_eq!(hex::encode(state_init_bytes(&code_hash(), &pair)), case.state_init, "{}: state_init", case.name);
-            assert_eq!(deterministic_account(&code_hash(), &pair), case.account_id, "{}: address", case.name);
+            let code_hash = code_hash_of(case);
+            assert_eq!(hex::encode(state_init_bytes(&code_hash, &pair)), case.state_init, "{}: state_init", case.name);
+            assert_eq!(deterministic_account(&code_hash, &pair), case.account_id, "{}: address", case.name);
         }
         assert!(v.cases.iter().any(|c| c.account_id == "0scaf38f4da73c18308919d2f94e5445cd4131e2a5"));
     }
 
     /// The state is the contract's own: the fork's `State::new` of the pair,
-    /// in the two-key standard's key type, for the vectors whose pair is two
-    /// keys.
+    /// in the standard's own type.
     #[test]
     fn the_state_is_the_contracts_state_new() {
-        for case in vectors().cases.iter().filter(|c| !c.name.contains("random bytes")) {
-            let pair = PublicKeyPair::parse(&case.pair).expect("two keys");
-            let key: defuse_wallet_two_key::TwoKeyPublicKey = case.pair.parse().expect("the two-key text form");
+        for case in &vectors().cases {
+            let pair = KeyHashPair::parse(&case.pair).expect("two hashes");
+            let key: defuse_wallet_two_key_ml_dsa_65::TwoKeyPublicKey =
+                case.pair.parse().expect("the standard's text form");
             let contracts = borsh::to_vec(&defuse_wallet::State::new(key)).unwrap();
             assert_eq!(contracts, state_bytes(&pair), "{}", case.name);
         }
@@ -131,10 +138,10 @@ mod tests {
     /// another account.
     #[test]
     fn the_address_commits_to_the_build_and_the_whole_first_state() {
-        let pair = PublicKeyPair::parse(&vectors().cases[0].pair).expect("two keys");
+        let pair = KeyHashPair::parse(&vectors().cases[0].pair).expect("two hashes");
         let base = deterministic_account(&code_hash(), &pair);
 
-        let swapped = PublicKeyPair { agent: pair.tee, tee: pair.agent };
+        let swapped = KeyHashPair { agent: pair.tee, tee: pair.agent };
         assert_ne!(deterministic_account(&code_hash(), &swapped), base);
         let mut other_build = code_hash();
         other_build[0] ^= 1;

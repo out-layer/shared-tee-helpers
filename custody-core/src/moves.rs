@@ -90,9 +90,10 @@ fn account_id(id: &str) -> Result<String, Refusal> {
     valid.then(|| id.to_string()).ok_or_else(|| Refusal::AccountId(id.to_string()))
 }
 
-/// A token id inside NEAR Intents, `nep141:<account>` or `nep245:<account>:<id>`:
-/// printable ASCII with no quote and no backslash, so it is written into JSON
-/// as it is.
+/// A token id inside NEAR Intents, such as `nep141:<account>` or
+/// `nep245:<account>:<id>`: a standard, a `:` and the rest, in printable ASCII
+/// with no quote and no backslash, so it is written into JSON as it is. Which
+/// tokens exist is the Intents contract's to say.
 fn token_id(id: &str) -> Result<&str, Refusal> {
     let valid = (1..=256).contains(&id.len())
         && id.contains(':')

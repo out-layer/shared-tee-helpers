@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use custody_core::{
-    halves::{proof, sign_half, verify_half, PublicKeyPair, Role},
+    halves::{proof, sign_half, verify_half, KeyHashPair, Role, DETERMINISTIC},
+    keys::{key, public_key},
     message::{Action, Promise, RequestMessage},
     TIMEOUT_SECS,
 };
@@ -13,8 +14,7 @@ use defuse_wallet::{
     actions::FunctionCall, AccountId, Gas, NearPromise, NearToken, Request, SignatureSchema,
     Timestamp,
 };
-use defuse_wallet_two_key::{crypto::ed25519::Ed25519PublicKey, TwoKeyPublicKey, WalletTwoKey};
-use ed25519_dalek::SigningKey;
+use defuse_wallet_two_key_ml_dsa_65::{TwoKeyPublicKey, WalletTwoKeyMlDsa65, PROOF_LEN};
 
 /// The contract's message for the same request.
 fn upstream(msg: &RequestMessage) -> defuse_wallet::RequestMessage {
@@ -121,24 +121,19 @@ fn a_message_encodes_and_hashes_as_the_contracts() {
 
 #[test]
 fn the_contract_accepts_the_proof_made_here_and_no_part_of_it() {
-    let agent = SigningKey::from_bytes(&[3; 32]);
-    let tee = SigningKey::from_bytes(&[4; 32]);
-    let pair = PublicKeyPair {
-        agent: agent.verifying_key().to_bytes(),
-        tee: tee.verifying_key().to_bytes(),
-    };
-    let theirs_pair = TwoKeyPublicKey {
-        agent: Ed25519PublicKey(pair.agent),
-        tee: Ed25519PublicKey(pair.tee),
-    };
+    let (agent, tee) = (key(&[3; 32]), key(&[4; 32]));
+    let pair = KeyHashPair::of(&public_key(&agent), &public_key(&tee));
+    let theirs_pair: TwoKeyPublicKey = pair.to_string().parse().expect("the contract reads the pair");
     assert_eq!(pair.to_string(), theirs_pair.to_string());
-    assert_eq!(pair.to_string().parse::<TwoKeyPublicKey>(), Ok(theirs_pair));
+    assert_eq!(custody_core::halves::PROOF_LEN, PROOF_LEN);
 
     for msg in messages().into_iter().take(50) {
         let theirs = upstream(&msg);
-        let a = sign_half(Role::Agent, &agent, &msg);
-        let e = sign_half(Role::Tee, &tee, &msg);
-        let accepts = |proof: &str| WalletTwoKey::verify_request_msg(&theirs_pair, &theirs, proof);
+        // random bytes that differ from message to message, as a signer's do
+        let rnd = msg.hash();
+        let a = sign_half(Role::Agent, &agent, &msg, &rnd);
+        let e = sign_half(Role::Tee, &tee, &msg, &rnd);
+        let accepts = |proof: &str| WalletTwoKeyMlDsa65::verify_request_msg(&theirs_pair, &theirs, proof);
 
         let both = proof(&a, &e);
         assert!(accepts(&both));
@@ -150,10 +145,16 @@ fn the_contract_accepts_the_proof_made_here_and_no_part_of_it() {
             proof(&e, &a),
             proof(&a, &a),
             proof(&e, &e),
-            hex::encode(a),
-            hex::encode(e),
+            a.to_json(),
+            e.to_json(),
             // each key under the other's role
-            proof(&sign_half(Role::Tee, &agent, &msg), &sign_half(Role::Agent, &tee, &msg)),
+            proof(
+                &sign_half(Role::Tee, &agent, &msg, &DETERMINISTIC),
+                &sign_half(Role::Agent, &tee, &msg, &DETERMINISTIC),
+            ),
+            // the proof in another text
+            format!("{both} "),
+            both.replacen(':', ": ", 1),
         ] {
             assert!(!accepts(&refused));
             assert!(!pair.verify(&msg, &refused));
@@ -165,7 +166,7 @@ fn the_contract_accepts_the_proof_made_here_and_no_part_of_it() {
         let mut other = msg.clone();
         other.nonce = other.nonce.wrapping_add(1);
         assert!(!pair.verify(&other, &both));
-        assert!(!WalletTwoKey::verify_request_msg(&theirs_pair, &upstream(&other), &both));
+        assert!(!WalletTwoKeyMlDsa65::verify_request_msg(&theirs_pair, &upstream(&other), &both));
     }
 }
 

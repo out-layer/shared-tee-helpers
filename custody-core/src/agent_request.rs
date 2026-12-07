@@ -6,11 +6,15 @@
 //! valid as the other.
 
 use borsh::BorshSerialize;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+use crate::{
+    halves,
+    keys::{key_hash, Key, PUBLIC_KEY_LEN, SIGNATURE_LEN},
+};
+
 /// The first bytes of what the agent's key signs for a request.
-pub const AGENT_REQUEST_DOMAIN: &[u8] = b"OUTLAYER_AGENT_REQUEST/V1";
+pub const AGENT_REQUEST_DOMAIN: &[u8] = b"OUTLAYER_AGENT_REQUEST/V2";
 
 /// How far a request's timestamp may be from the verifier's clock, either
 /// way, in seconds.
@@ -28,7 +32,7 @@ pub struct AgentRequest<'a> {
     pub wallet_contract: &'a str,
     /// In capitals: `POST`.
     pub method: &'a str,
-    /// The path with its query, as sent: `/wallet/contract/v1/operations`.
+    /// The route's path exactly, with no query: `/wallet/contract/v1/operations`.
     pub path: &'a str,
     /// The body as sent; empty when there is none.
     pub body: &'a [u8],
@@ -51,20 +55,27 @@ impl AgentRequest<'_> {
         bytes
     }
 
-    pub fn sign(&self, key: &SigningKey) -> [u8; 64] {
-        key.sign(&self.signed_bytes()).to_bytes()
+    /// The agent's signature over this request, with `rnd` as the
+    /// signature's randomness.
+    pub fn sign(&self, key: &Key, rnd: &[u8; 32]) -> [u8; SIGNATURE_LEN] {
+        halves::sign(key, &self.signed_bytes(), rnd)
     }
 
-    /// Whether `signature` is the agent's over this request, and the
-    /// request's timestamp is within [`MAX_CLOCK_DISTANCE_SECS`] of `now`
-    /// (seconds since the Unix epoch). That the nonce is new is the caller's
-    /// to check.
-    pub fn verify(&self, agent: &[u8; 32], signature: &[u8; 64], now: u64) -> bool {
-        let Ok(key) = VerifyingKey::from_bytes(agent) else {
-            return false;
-        };
-        self.timestamp.abs_diff(now) <= MAX_CLOCK_DISTANCE_SECS
-            && key.verify_strict(&self.signed_bytes(), &Signature::from_bytes(signature)).is_ok()
+    /// Whether `agent` is the key whose hash the wallet contract holds for
+    /// its agent (`agent_hash_on_chain`), `signature` is that key's over this
+    /// request, and the request's timestamp is within
+    /// [`MAX_CLOCK_DISTANCE_SECS`] of `now` (seconds since the Unix epoch).
+    /// That the nonce is new is the caller's to check.
+    pub fn verify(
+        &self,
+        agent_hash_on_chain: &[u8; 32],
+        agent: &[u8; PUBLIC_KEY_LEN],
+        signature: &[u8; SIGNATURE_LEN],
+        now: u64,
+    ) -> bool {
+        &key_hash(agent) == agent_hash_on_chain
+            && self.timestamp.abs_diff(now) <= MAX_CLOCK_DISTANCE_SECS
+            && halves::verify(agent, &self.signed_bytes(), signature)
     }
 }
 
@@ -82,7 +93,7 @@ pub struct SignedAgentRequest {
     pub timestamp: u64,
     /// 16 bytes in lowercase hex.
     pub nonce: String,
-    /// 64 bytes in lowercase hex.
+    /// 3309 bytes in standard base64 with padding.
     pub signature: String,
 }
 
@@ -90,9 +101,10 @@ pub struct SignedAgentRequest {
 #[cfg(feature = "serde")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotSigned {
-    /// The field is not the bytes it should be, in lowercase hex.
+    /// The field is not the bytes it should be, in its one spelling.
     Field(&'static str),
-    /// The signature is not the agent's over this request, or the request's
+    /// The key is not the one the wallet contract holds for its agent, the
+    /// signature is not that key's over this request, or the request's
     /// timestamp is not the current time.
     Signature,
 }
@@ -102,7 +114,7 @@ impl std::fmt::Display for NotSigned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Field("nonce") => f.write_str("the request's nonce is not 16 bytes in lowercase hex"),
-            Self::Field(field) => write!(f, "the request's {field} is not 64 bytes in lowercase hex"),
+            Self::Field(field) => write!(f, "the request's {field} is not 3309 bytes in base64 with padding"),
             Self::Signature => f.write_str(
                 "the request is not signed by the agent's key of this wallet contract, or its \
                  timestamp is not the current time",
@@ -113,13 +125,15 @@ impl std::fmt::Display for NotSigned {
 
 #[cfg(feature = "serde")]
 impl SignedAgentRequest {
-    /// The request, when it was signed by `agent` as `wallet_contract` and its
-    /// timestamp is within [`MAX_CLOCK_DISTANCE_SECS`] of `now`. That the
+    /// The request, when it was signed as `wallet_contract` by `agent`, the
+    /// key whose hash the wallet contract holds (`agent_hash_on_chain`), and
+    /// its timestamp is within [`MAX_CLOCK_DISTANCE_SECS`] of `now`. That the
     /// nonce is new is the caller's to check.
     pub fn verified<'a>(
         &'a self,
         wallet_contract: &'a str,
-        agent: &[u8; 32],
+        agent_hash_on_chain: &[u8; 32],
+        agent: &[u8; PUBLIC_KEY_LEN],
         now: u64,
     ) -> Result<AgentRequest<'a>, NotSigned> {
         let request = AgentRequest {
@@ -130,8 +144,8 @@ impl SignedAgentRequest {
             timestamp: self.timestamp,
             nonce: crate::text::hex(&self.nonce).ok_or(NotSigned::Field("nonce"))?,
         };
-        let signature = crate::text::hex(&self.signature).ok_or(NotSigned::Field("signature"))?;
-        if !request.verify(agent, &signature, now) {
+        let signature = crate::text::base64(&self.signature).ok_or(NotSigned::Field("signature"))?;
+        if !request.verify(agent_hash_on_chain, agent, &signature, now) {
             return Err(NotSigned::Signature);
         }
         Ok(request)
@@ -142,7 +156,8 @@ impl SignedAgentRequest {
 mod tests {
     use super::*;
     use crate::{
-        halves::{verify_half, Role},
+        halves::{verify_half, Half, Role, DETERMINISTIC},
+        keys::public_key,
         message::{Action, Promise, RequestMessage},
         AGENT_PREFIX, TEE_PREFIX,
     };
@@ -160,20 +175,28 @@ mod tests {
         }
     }
 
-    fn key() -> SigningKey {
-        SigningKey::from_bytes(&[5; 32])
+    fn key() -> Key {
+        crate::keys::key(&[5; 32])
+    }
+
+    fn agent() -> [u8; PUBLIC_KEY_LEN] {
+        public_key(&key())
     }
 
     #[test]
     fn a_signed_request_verifies() {
-        let signature = request().sign(&key());
-        assert!(request().verify(&key().verifying_key().to_bytes(), &signature, NOW));
+        let signature = request().sign(&key(), &DETERMINISTIC);
+        assert!(request().verify(&key_hash(&agent()), &agent(), &signature, NOW));
+        // random bytes change the signature, not whether it verifies
+        let hedged = request().sign(&key(), &[9; 32]);
+        assert_ne!(hedged, signature);
+        assert!(request().verify(&key_hash(&agent()), &agent(), &hedged, NOW));
     }
 
     #[test]
     fn a_change_of_any_field_fails() {
-        let agent = key().verifying_key().to_bytes();
-        let signature = request().sign(&key());
+        let agent = agent();
+        let signature = request().sign(&key(), &DETERMINISTIC);
 
         let changed = [
             AgentRequest { wallet_contract: "trader.bob.near", ..request() },
@@ -185,11 +208,15 @@ mod tests {
             AgentRequest { nonce: [8; 16], ..request() },
         ];
         for request in changed {
-            assert!(!request.verify(&agent, &signature, NOW), "{request:?}");
+            assert!(!request.verify(&key_hash(&agent), &agent, &signature, NOW), "{request:?}");
         }
 
-        let other = SigningKey::from_bytes(&[6; 32]).verifying_key().to_bytes();
-        assert!(!request().verify(&other, &signature, NOW));
+        let other = public_key(&crate::keys::key(&[6; 32]));
+        // another key: under its own hash, and under the agent's
+        assert!(!request().verify(&key_hash(&other), &other, &signature, NOW));
+        assert!(!request().verify(&key_hash(&agent), &other, &signature, NOW));
+        // the agent's key held to another hash
+        assert!(!request().verify(&key_hash(&other), &agent, &signature, NOW));
     }
 
     #[test]
@@ -201,8 +228,8 @@ mod tests {
 
     #[test]
     fn a_request_is_valid_only_near_its_timestamp() {
-        let agent = key().verifying_key().to_bytes();
-        let signature = request().sign(&key());
+        let agent = agent();
+        let signature = request().sign(&key(), &DETERMINISTIC);
 
         for (now, valid) in [
             (NOW, true),
@@ -213,7 +240,7 @@ mod tests {
             (0, false),
             (u64::MAX, false),
         ] {
-            assert_eq!(request().verify(&agent, &signature, now), valid, "{now}");
+            assert_eq!(request().verify(&key_hash(&agent), &agent, &signature, now), valid, "{now}");
         }
     }
 
@@ -247,16 +274,16 @@ mod tests {
                 action: Action::Transfer { amount: 1 },
             },
         };
-        let signature = request().sign(&key());
-        let agent = key().verifying_key().to_bytes();
-        assert!(!verify_half(Role::Agent, &agent, &msg, &signature));
-        assert!(!verify_half(Role::Tee, &agent, &msg, &signature));
+        let half = Half { public_key: agent(), signature: request().sign(&key(), &DETERMINISTIC) };
+        let on_chain = key_hash(&agent());
+        assert!(!verify_half(Role::Agent, &on_chain, &msg, &half));
+        assert!(!verify_half(Role::Tee, &on_chain, &msg, &half));
     }
 
     #[cfg(feature = "serde")]
     #[test]
     fn a_handed_on_request_is_verified_from_its_text() {
-        let agent = key().verifying_key().to_bytes();
+        let agent = agent();
         let request = || AgentRequest { nonce: [0xab; 16], ..request() };
         let handed = SignedAgentRequest {
             method: OPERATION_METHOD.to_string(),
@@ -264,24 +291,32 @@ mod tests {
             body: String::from_utf8(request().body.to_vec()).unwrap(),
             timestamp: NOW,
             nonce: hex::encode(request().nonce),
-            signature: hex::encode(request().sign(&key())),
+            signature: {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                STANDARD.encode(request().sign(&key(), &DETERMINISTIC))
+            },
         };
-        assert_eq!(handed.verified("trader.alice.near", &agent, NOW), Ok(request()));
+        assert_eq!(handed.verified("trader.alice.near", &key_hash(&agent), &agent, NOW), Ok(request()));
 
         // as another wallet contract, by another key, at another time
-        assert_eq!(handed.verified("trader.bob.near", &agent, NOW), Err(NotSigned::Signature));
-        assert_eq!(handed.verified("trader.alice.near", &[9; 32], NOW), Err(NotSigned::Signature));
+        assert_eq!(handed.verified("trader.bob.near", &key_hash(&agent), &agent, NOW), Err(NotSigned::Signature));
         assert_eq!(
-            handed.verified("trader.alice.near", &agent, NOW + MAX_CLOCK_DISTANCE_SECS + 1),
+            handed.verified("trader.alice.near", &key_hash(&agent), &public_key(&crate::keys::key(&[9; 32])), NOW),
+            Err(NotSigned::Signature)
+        );
+        assert_eq!(
+            handed.verified("trader.alice.near", &key_hash(&agent), &agent, NOW + MAX_CLOCK_DISTANCE_SECS + 1),
             Err(NotSigned::Signature)
         );
 
         // the same bytes in another spelling are not the request
         let capitals = SignedAgentRequest { nonce: handed.nonce.to_uppercase(), ..handed.clone() };
-        assert_eq!(capitals.verified("trader.alice.near", &agent, NOW), Err(NotSigned::Field("nonce")));
-        let capitals = SignedAgentRequest { signature: handed.signature.to_uppercase(), ..handed.clone() };
-        assert_eq!(capitals.verified("trader.alice.near", &agent, NOW), Err(NotSigned::Field("signature")));
+        assert_eq!(capitals.verified("trader.alice.near", &key_hash(&agent), &agent, NOW), Err(NotSigned::Field("nonce")));
+        for signature in [handed.signature[4..].to_string(), format!("{} ", handed.signature), handed.signature.replacen('A', "-", 1), hex::encode([0u8; 64])] {
+            let other = SignedAgentRequest { signature, ..handed.clone() };
+            assert_eq!(other.verified("trader.alice.near", &key_hash(&agent), &agent, NOW), Err(NotSigned::Field("signature")));
+        }
         let short = SignedAgentRequest { nonce: handed.nonce[2..].to_string(), ..handed };
-        assert_eq!(short.verified("trader.alice.near", &agent, NOW), Err(NotSigned::Field("nonce")));
+        assert_eq!(short.verified("trader.alice.near", &key_hash(&agent), &agent, NOW), Err(NotSigned::Field("nonce")));
     }
 }

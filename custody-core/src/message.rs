@@ -4,8 +4,10 @@
 //! what is served: one promise to another account, carrying one function call
 //! or one transfer. There is no wallet operation (no extension, no signature
 //! mode), no state-init action, no `refund_to` and no `pay_for_gas`; the
-//! encoder writes those as empty or false. There is no decoder: a request is
-//! built here from an operation, never read from a caller.
+//! encoder writes those as empty or false. There is no decoder of the
+//! contract's forms: a request is built here from an operation. The serde
+//! form of these types is the one a request travels in between the parts of
+//! the product, and it expresses nothing more than they do.
 //!
 //! This is the guarantee on-chain custody rests on. The TEE's half is made
 //! only over a `RequestMessage`, so a request with a wallet operation

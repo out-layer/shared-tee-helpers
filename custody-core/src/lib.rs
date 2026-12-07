@@ -1,7 +1,8 @@
 //! Agent On-chain custody: the bytes that are signed for a wallet contract of
-//! the two-key standard, and the rules about it that are pure.
+//! the two-key ML-DSA-65 standard, and the rules about it that are pure.
 //!
-//! Nothing here does I/O: no HTTP, no RPC, no clock, no randomness. The
+//! Nothing here does I/O: no HTTP, no RPC, no clock, no randomness (a signature
+//! takes its random bytes from the caller). The
 //! keystore, the coordinator, the CLI and the owner's recovery tool all build
 //! on this crate, so there is one implementation of each byte format.
 
@@ -12,15 +13,19 @@ pub mod halves;
 pub mod keys;
 pub mod message;
 pub mod moves;
+pub mod nep413;
+pub mod seal;
+pub mod standard;
+pub mod statement;
 pub mod text;
 
 /// What the agent's key signs for a move: this prefix, then the 32 bytes of
 /// the request's hash. The same constant is in the contract.
-pub const AGENT_PREFIX: &[u8] = b"NEAR_WALLET_TWO_KEY/V1/AGENT";
+pub const AGENT_PREFIX: &[u8] = b"NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/AGENT";
 
 /// What the TEE's key signs for a move: this prefix, then the 32 bytes of the
 /// request's hash. The same constant is in the contract.
-pub const TEE_PREFIX: &[u8] = b"NEAR_WALLET_TWO_KEY/V1/TEE";
+pub const TEE_PREFIX: &[u8] = b"NEAR_WALLET_TWO_KEY_ML_DSA_65/V1/TEE";
 
 /// The wallet contract's prefix of a request's canonical hash.
 pub const REQUEST_DOMAIN: &[u8] = b"NEAR_WALLET_CONTRACT/V1";
