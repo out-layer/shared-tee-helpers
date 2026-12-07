@@ -1521,6 +1521,55 @@ pub struct Approver {
     pub pubkey: Option<String>,
 }
 
+/// The policy of a wallet whose owner has stated none: the default every
+/// wallet starts under, written as a policy and judged by the same engine as a
+/// stated one.
+///
+/// It opens what would otherwise default to DENY when no capability is named
+/// (`raw_sign`, `confidential`, `payment_check`, `swap`,
+/// `cross_chain_withdraw`, `limit_order`): those defaults exist so a STATED
+/// policy cannot be walked around, and a wallet with no policy has no
+/// whitelist and no type gate to walk around. So a fresh wallet may do
+/// anything; the owner funds it and then states what it may not do.
+///
+/// What it leaves closed, by not naming it:
+///
+/// * `intents_call`. SECURITY — NEVER OPEN IT HERE. A wallet with no policy
+///   may `call` any contract but the intents contract: a call there acts as
+///   the wallet's intents account and can add a key that signs for it for
+///   ever, past any policy or freeze set later. See the block at
+///   [`INTENTS_CONTRACTS`].
+/// * raw signing with the NEAR key. `raw_sign` is opened WITHOUT a `chains`
+///   list on purpose, which opens every chain but near: a raw signature by
+///   the NEAR key is any NEAR transaction, a call to the intents contract
+///   included. Never add a list naming near here (`raw_sign_names_near`).
+///
+/// `sign_message`, `evm_sign` and `solana_sign` are not named either: their
+/// engines read the STATED policy directly and treat an absent one as
+/// unrestricted, so naming them here would be dead text that also answers
+/// wrongly if it were ever reached (`chain_sign_decision` denies a raw
+/// transaction unless `raw_tx` is explicitly true).
+///
+/// A change of this text changes what every wallet with no policy may do, in
+/// both ways of custody. It ships with the enclave's image, like the engine.
+pub const DEFAULT_POLICY_JSON: &str = r#"{
+  "capabilities": {
+    "raw_sign":             { "allowed": true },
+    "confidential":         { "allowed": true },
+    "payment_check":        { "allowed": true },
+    "swap":                 { "allowed": true },
+    "cross_chain_withdraw": { "allowed": true },
+    "limit_order":          { "allowed": true }
+  }
+}"#;
+
+impl Policy {
+    /// [`DEFAULT_POLICY_JSON`] as the engine reads it.
+    pub fn default_for_a_wallet_with_none() -> Policy {
+        serde_json::from_str(DEFAULT_POLICY_JSON).expect("the default policy is a policy")
+    }
+}
+
 /// Capabilities gating the non-Built primitives. Absent → per-capability defaults.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -2946,6 +2995,102 @@ fn approval_demand(approval: Option<&Approval>, capability: &str) -> Decision {
 
 #[cfg(test)]
 mod tests {
+    /// An agent whose wallet has no policy keeps working: every kind of
+    /// operation is allowed, with nothing spent and with a great deal spent,
+    /// since nothing limits it. Four things stay refused, which no absent
+    /// policy opens. Written out by hand, kind by kind: a change of the
+    /// default that stops an agent with no policy shows here by its name.
+    #[test]
+    fn an_agent_with_no_policy_keeps_working() {
+        use serde_json::json;
+        let default = Policy::default_for_a_wallet_with_none();
+        let op = |v: serde_json::Value| -> Op { serde_json::from_value(v).unwrap() };
+        let call = |to: &str, method: &str, deposit: &str| {
+            json!({"kind": "call", "to": to, "method": method, "args_base64": "e30=", "gas": "30000000000000", "deposit": deposit})
+        };
+        let hash = "00".repeat(32);
+        let works = [
+            ("a transfer", json!({"kind": "transfer", "to": "bob.near", "amount": "5"})),
+            ("a large transfer", json!({"kind": "transfer", "to": "anyone.near", "amount": "1000000000000000000000000000"})),
+            ("a call", call("app.near", "do", "0")),
+            ("a call with a deposit", call("app.near", "do", "1000000000000000000000000")),
+            ("a token's ft_transfer", call("wrap.near", "ft_transfer", "1")),
+            ("a delete", json!({"kind": "delete", "beneficiary": "bob.near"})),
+            ("a withdrawal", json!({"kind": "withdraw", "to": "bob.near", "amount": "5", "token": "nep141:wrap.near"})),
+            ("a withdrawal of a bare token id", json!({"kind": "withdraw", "to": "bob.near", "amount": "5", "token": "wrap.near"})),
+            ("a native withdrawal", json!({"kind": "withdraw", "to": "bob.near", "amount": "5", "token": "native"})),
+            ("an intents transfer", json!({"kind": "intents_transfer", "to": "bob.near", "amount": "5", "token": "nep141:wrap.near"})),
+            ("an intents storage deposit", json!({"kind": "intents_storage_deposit", "contract_id": "wrap.near", "account_id": "bob.near", "amount": "1250000000000000000000"})),
+            ("a swap", json!({"kind": "swap", "token_in": "nep141:wrap.near", "amount_in": "5", "token_out": "nep141:usdt.tether-token.near", "min_out": "1"})),
+            ("a cross-chain withdrawal", json!({"kind": "cross_chain_withdraw", "to": "0x0000000000000000000000000000000000000001", "amount": "5", "token": "nep141:wrap.near", "chain": "base"})),
+            ("a confidential withdrawal", json!({"kind": "confidential", "flow": "withdraw", "to": "bob.near", "amount": "5", "token": "nep141:wrap.near", "chain": "near"})),
+            ("a limit order", json!({"kind": "limit_order", "to": "bob.near", "to_type": "intents", "amount": "5", "token": "nep141:wrap.near", "token_out": "nep141:usdt.tether-token.near", "min_amount_out": "1"})),
+            ("a payment check", json!({"kind": "payment_check", "amount": "5", "token": "nep141:wrap.near"})),
+            ("a raw signature on ethereum", json!({"kind": "raw", "chain": "ethereum", "payload_hash": hash})),
+            ("a raw signature on solana", json!({"kind": "raw", "chain": "solana", "payload_hash": hash})),
+            ("a signed message", json!({"kind": "sign_message", "message_hash": hash, "recipient": "app.near"})),
+            ("a bearer token", json!({"kind": "auth", "purpose": "bearer", "seed": "s"})),
+        ];
+        let spent = Usage::from_current_usage(&json!({
+            "hourly": {"native": "999000000000000000000000000000", "nep141:wrap.near": "999000000000000000000000000000"},
+            "daily": {"native": "999000000000000000000000000000", "nep141:wrap.near": "999000000000000000000000000000"},
+            "monthly": {"native": "999000000000000000000000000000", "nep141:wrap.near": "999000000000000000000000000000"},
+            "hourly_tx_count": 100000
+        }));
+        for (what, body) in &works {
+            let op = op(body.clone());
+            for (state, usage) in [("nothing known of its spending", None), ("a great deal spent", Some(&spent))] {
+                assert_eq!(
+                    evaluate(&default, &op, usage, 0),
+                    Decision::Allow,
+                    "{what} is no longer allowed for a wallet with no policy ({state})"
+                );
+            }
+        }
+
+        let refused = [
+            ("a call to the intents contract", call("intents.near", "add_public_key", "1"), "intents.near"),
+            ("a call to the keystore DAO", call("dao.outlayer.near", "act_proposal", "0"), "keystore DAO"),
+            ("a raw signature by the NEAR key", json!({"kind": "raw", "chain": "near", "payload_hash": hash}), "Raw signing on near"),
+        ];
+        for (what, body, why) in &refused {
+            match evaluate(&default, &op(body.clone()), None, 0) {
+                Decision::Deny { reason } => assert!(reason.contains(why), "{what}: {reason}"),
+                other => panic!("{what} is not refused for a wallet with no policy: {other:?}"),
+            }
+        }
+        // and nothing asks for approvers or reads as frozen: there is nobody to ask
+        assert!(default.approval.is_none() && !default.frozen);
+    }
+
+    /// The default policy is a policy, and says exactly this: six capabilities
+    /// opened and nothing else stated. `intents_call` is not opened, and
+    /// `raw_sign` names no chain, so the NEAR key signs no raw transaction.
+    #[test]
+    fn the_default_policy_opens_six_capabilities_and_states_nothing_else() {
+        let policy = Policy::default_for_a_wallet_with_none();
+        assert!(!policy.frozen && policy.rules.is_none() && policy.approval.is_none() && policy.webhook_url.is_none());
+        let stated = serde_json::to_value(policy.capabilities.as_ref().expect("capabilities")).unwrap();
+        let opened: std::collections::BTreeSet<&str> = stated
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| {
+                assert_eq!(v["allowed"], true, "{k}");
+                assert!(v.as_object().unwrap().iter().all(|(f, x)| f == "allowed" || x.is_null()), "{k} states more than `allowed`");
+                k.as_str()
+            })
+            .collect();
+        assert_eq!(
+            opened,
+            ["confidential", "cross_chain_withdraw", "limit_order", "payment_check", "raw_sign", "swap"].into()
+        );
+        // the text itself names nothing the engine does not read
+        let text: serde_json::Value = serde_json::from_str(DEFAULT_POLICY_JSON).unwrap();
+        assert_eq!(text.as_object().unwrap().keys().collect::<Vec<_>>(), ["capabilities"]);
+    }
+
     use super::*;
     use serde_json::json;
 
