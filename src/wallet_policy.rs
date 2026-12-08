@@ -832,9 +832,8 @@ fn quorum_is_reachable(approval: &Approval, rule: &str, unmet: &str) -> Result<(
 ///   waits, so it is refused here where the owner can still see it;
 /// * `rules.addresses.unlisted`: `refuse` or `ask`, and `ask` only under a
 ///   whitelist with a quorum to ask;
-/// * `rules.recipients` ([`RecipientRule`]): one entry per address, each with
-///   terms, the address one the address filter lets through, its caps whole
-///   numbers, `over` one of `refuse` and `ask`, and `ask` with a quorum.
+/// * `rules.recipients` ([`RecipientRule`]): one entry per address, each
+///   exempt, the address one the address filter lets through.
 pub fn policy_is_storable(policy: &Policy) -> Result<(), String> {
     lock_is_satisfiable(policy)?;
 
@@ -889,8 +888,8 @@ pub fn policy_is_storable(policy: &Policy) -> Result<(), String> {
         if !seen.insert(recipient_key(who)) {
             return Err(format!("rules.recipients names {who} twice: one entry per address"));
         }
-        if !rule.is_exempt() && !rule.has_caps() {
-            return Err(format!("rules.recipients entry for {who} sets nothing: give it exempt, limits, or drop it"));
+        if !rule.exempt {
+            return Err(format!("rules.recipients entry for {who} is not exempt, which is all an entry says: drop it"));
         }
         if let Some(addresses) = rules.and_then(|r| r.addresses.as_ref()) {
             let listed = addresses.list.iter().any(|a| same_address(a, who));
@@ -906,30 +905,6 @@ pub fn policy_is_storable(policy: &Policy) -> Result<(), String> {
                 }
                 _ => {}
             }
-        }
-        for (window, entries) in rule.limits.as_ref().map(|l| l.windows()).into_iter().flatten() {
-            for (token, max) in entries.into_iter().flatten() {
-                if !max.bytes().all(|b| b.is_ascii_digit()) || max.parse::<u128>().is_err() {
-                    return Err(format!(
-                        "rules.recipients {who}: the {window} limit for {token} is not a whole number in the \
-                         token's smallest unit"
-                    ));
-                }
-            }
-        }
-        if rule.over.is_some() && !rule.has_caps() {
-            return Err(format!("rules.recipients {who}: over is set but there are no limits of its own to go past"));
-        }
-        match rule.over.as_deref() {
-            None | Some("refuse") => {}
-            Some("ask") => {
-                let approval = policy
-                    .approval
-                    .as_ref()
-                    .ok_or_else(|| format!("rules.recipients {who}: over 'ask' needs an approval block: there is nobody to ask"))?;
-                quorum_is_reachable(approval, "rules.recipients over 'ask'", "a payment past the cap could never be approved")?;
-            }
-            Some(other) => return Err(format!("rules.recipients {who}: over '{other}' is not one of refuse, ask")),
         }
     }
     Ok(())
@@ -1315,7 +1290,7 @@ impl Op {
     /// caps ([`RecipientRule`]): a payment on NEAR, where the address is the
     /// account that receives it. Not a withdrawal to another chain: an address
     /// names no chain, and the same string elsewhere is another holder.
-    pub fn is_exempt_kind(&self) -> bool {
+    fn is_exempt_kind(&self) -> bool {
         matches!(self, Op::Transfer { .. } | Op::Withdraw { .. } | Op::IntentsTransfer { .. })
     }
 
@@ -1415,123 +1390,96 @@ pub struct Rules {
     pub rate_limit: Option<RateLimit>,
     #[serde(default)]
     pub time_restrictions: Option<TimeRestrictions>,
-    /// Addresses held to terms of their own ([`RecipientRule`]).
+    /// Addresses a payment to which is outside the general caps ([`RecipientRule`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipients: Option<Vec<RecipientRule>>,
 }
 
-/// An address held to terms of its own, beside the general rules.
+/// An address a payment to which is outside the general caps.
 ///
-/// Two independent terms:
+/// A payment on NEAR to an exempt address (a transfer, a withdrawal, an
+/// intents transfer: [`Op::is_exempt_kind`]) is not counted in `limits` and
+/// not held to them, not held to the hourly count, and not put before the
+/// approvers by the generic trigger. Everything else still applies: frozen,
+/// the kinds, the tokens, the address filter, the hours, the capabilities.
+/// A withdrawal to another chain is not exempt: an address string names no
+/// chain, and the same string on another chain is another holder. Any other
+/// kind aimed at the address — a call moves what its arguments say, not what
+/// its `to` says — is judged and counted like a payment to any address.
 ///
-/// * `exempt` — a payment to this address on NEAR (a transfer, a withdrawal,
-///   an intents transfer: [`Op::is_exempt_kind`]) is outside the general caps:
-///   it is not counted in `limits` and not held to them, not held to the
-///   hourly count, and not put before the approvers by the generic trigger.
-///   A withdrawal to another chain is not: an address string names no chain,
-///   and the same string on another chain is another holder. Any other kind
-///   aimed at the address — a call moves what its arguments say, not what its
-///   `to` says — is judged as before.
-/// * `limits` + `over` — the address's own caps, counted over every operation
-///   whose destination is the address: a tighter cap must not leak through a
-///   call's deposit. A delete naming it as beneficiary is refused (the whole
-///   balance has no amount to cap), and so is a `w_execute_extension` request
-///   that pays it in any role. What a call's ARGUMENTS send to it is not seen
-///   (as with the address list). Past a cap the operation is refused
-///   (`over: "refuse"`, the default) or waits for the approvers
-///   (`over: "ask"`), whatever `auto_up_to` and `excluded_types` say.
-///
-/// Exempt with caps of its own replaces the general caps for the address;
-/// caps alone are counted in both. A rule does not list an address: the
-/// address filter still applies, and [`policy_is_storable`] refuses a rule for
+/// A rule does not list an address: [`policy_is_storable`] refuses a rule for
 /// an address the filter refuses.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipientRule {
     pub address: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exempt: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<RecipientLimits>,
-    /// `"refuse"` (and absent) or `"ask"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub over: Option<String>,
+    pub exempt: bool,
 }
 
-/// An address's own caps, in the shape of [`Limits`]: per token, in the
-/// token's smallest unit, `*` for every token.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecipientLimits {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_transaction: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hourly: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub daily: Option<BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub monthly: Option<BTreeMap<String, String>>,
+/// Which of an agent's two policies a request is about.
+///
+/// An agent with a wallet contract has two: its own (`agent`), over the
+/// working account the enclave signs for alone, and the wallet contract's
+/// (`wallet_contract`), over what the enclave co-signs from the contract. Each
+/// is an entry of its own in the policy contract, under a key of its own, with
+/// its own version, lock, freeze and spend counters; the owner stores both in
+/// one transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyOf {
+    #[default]
+    Agent,
+    WalletContract,
 }
 
-impl RecipientLimits {
-    fn windows(&self) -> [(&'static str, Option<&BTreeMap<String, String>>); 4] {
-        [
-            ("per_transaction", self.per_transaction.as_ref()),
-            ("hourly", self.hourly.as_ref()),
-            ("daily", self.daily.as_ref()),
-            ("monthly", self.monthly.as_ref()),
-        ]
+impl PolicyOf {
+    /// The word on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PolicyOf::Agent => "agent",
+            PolicyOf::WalletContract => "wallet_contract",
+        }
     }
 }
 
-impl RecipientRule {
-    fn is_exempt(&self) -> bool {
-        self.exempt.unwrap_or(false)
-    }
-    fn has_caps(&self) -> bool {
-        self.limits.as_ref().is_some_and(|l| l.windows().iter().any(|(_, m)| m.is_some_and(|m| !m.is_empty())))
-    }
+/// Whether a payment of `op` goes to an exempt address.
+fn pays_exempt(rules: Option<&Rules>, op: &Op) -> bool {
+    payment_recipient(op).is_some_and(|dest| exempt_keys(rules).contains(&dest))
 }
 
-/// The rule that names `dest`, if any: matched as the address filter matches.
-fn recipient_rule<'a>(rules: Option<&'a Rules>, dest: &str) -> Option<&'a RecipientRule> {
-    rules?.recipients.as_ref()?.iter().find(|r| same_address(&r.address, dest))
+/// The keys of the exempt addresses, each once however many entries name it.
+fn exempt_keys(rules: Option<&Rules>) -> BTreeSet<String> {
+    let recipients = rules.and_then(|r| r.recipients.as_ref());
+    recipients.into_iter().flatten().filter(|r| r.exempt).map(|r| recipient_key(&r.address)).collect()
 }
 
-/// The key a recipient's spend is counted under: an EVM address in lower case
-/// (any case of it is the same twenty bytes, see [`same_address`]), anything
-/// else exactly as written.
+fn is_evm(s: &str) -> bool {
+    s.len() == 42 && s.starts_with("0x") && s.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// The key an address is matched and counted under: an EVM address in lower
+/// case (any case of it is the same twenty bytes), anything else exactly as
+/// written ([`same_address`]).
 pub fn recipient_key(address: &str) -> String {
-    let evm = address.len() == 42 && address.starts_with("0x") && address.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit);
-    if evm { address.to_ascii_lowercase() } else { address.to_string() }
+    if is_evm(address) { address.to_ascii_lowercase() } else { address.to_string() }
 }
 
-/// Where a spend is counted: its recipient, and whether it is a payment to
-/// that recipient on NEAR ([`Op::is_exempt_kind`]) — the only kind an exempt
-/// address takes outside the general caps. The coordinator records
-/// every spend with this; the engine reads the counters by it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct UsageTarget {
-    pub recipient: Option<String>,
-    pub payment: bool,
-}
-
-pub fn usage_target(op: &Op) -> UsageTarget {
-    match op.destination().filter(|d| !d.is_empty()) {
-        Some(dest) => UsageTarget { recipient: Some(recipient_key(dest)), payment: op.is_exempt_kind() },
-        None => UsageTarget::default(),
-    }
+/// The recipient a spend is counted under: the destination of a payment on
+/// NEAR ([`Op::is_exempt_kind`]), the only kind an exempt address takes
+/// outside the general caps. The coordinator records every spend with it; the
+/// engine takes exempt payments off the totals by it.
+pub fn payment_recipient(op: &Op) -> Option<String> {
+    op.destination().filter(|d| !d.is_empty() && op.is_exempt_kind()).map(recipient_key)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Addresses {
     /// `"whitelist"`, `"blacklist"`, or `"none"`. Absent means `"whitelist"`.
     ///
-    /// Any OTHER value refuses the operation rather than being ignored. It
-    /// used to be ignored, and that made a typo — `allowlist` for `whitelist`
-    /// — switch the address filter off entirely while the policy still listed
-    /// the addresses it was no longer enforcing. Nothing reported it; the
-    /// owner's only symptom was a payment that went through.
+    /// Any OTHER value refuses the operation, never reads as no filter: a
+    /// typo — `allowlist` for `whitelist` — read that way would switch the
+    /// address filter off while the policy still lists the addresses, and the
+    /// owner's only symptom would be a payment that went through.
     ///
     /// `"none"` is how an owner asks for no filtering DELIBERATELY, which is
     /// why it is a value here and not the absence of one.
@@ -1546,8 +1494,9 @@ pub struct Addresses {
     ///
     /// Read under `whitelist` only, and only for a payment
     /// ([`Op::may_ask_about_destination`]): a call, a delete, a limit order, a
-    /// storage deposit or a confidential flow aimed off the list is refused as
-    /// before, and so are the accounts inside a `w_execute_extension` request.
+    /// storage deposit or a confidential flow aimed off the list is refused
+    /// whatever this says, and so are the accounts inside a
+    /// `w_execute_extension` request.
     /// An asked address always waits — `approval.auto_up_to` and
     /// `approval.excluded_types` do not let it through — and without an
     /// approval threshold it is refused ([`policy_is_storable`] keeps such a
@@ -1876,25 +1825,16 @@ pub struct Usage {
     /// wallet for the duration, silently, at exactly the moment the system is
     /// least healthy.
     pub all_unreadable: bool,
-    /// What was sent to each recipient ([`recipient_key`]), split into
-    /// payments and everything else ([`UsageTarget`]). Every spend with a
-    /// recipient is in the totals above AND here.
-    pub by_recipient: BTreeMap<String, RecipientUsage>,
-    /// The document carried no `by_recipient`: what was sent to any address is
-    /// unknown, so a cap of an address's own refuses and no exempt spend is
-    /// taken off the totals.
-    pub by_recipient_unreadable: bool,
+    /// The payments on NEAR to each recipient ([`payment_recipient`]), under
+    /// [`recipient_key`]; every one of them is in the totals above as well.
+    /// `None`: the document carried no breakdown, or one this engine cannot
+    /// read — what went to an exempt address is unknown, so nothing is taken
+    /// off the totals (stricter, never looser).
+    pub by_recipient: Option<BTreeMap<String, WindowCounts>>,
 }
 
-/// One recipient's counters ([`Usage::by_recipient`]).
-#[derive(Debug, Clone, Default)]
-pub struct RecipientUsage {
-    pub payment: WindowCounts,
-    pub other: WindowCounts,
-}
-
-/// Per-token spend in each window, the hourly count, and the figures that
-/// could not be read (`"<window>:<token>"`).
+/// One recipient's payments in each window, its hourly count, and the figures
+/// that could not be read (`"<window>:<token>"`).
 #[derive(Debug, Clone, Default)]
 pub struct WindowCounts {
     pub daily: BTreeMap<String, u128>,
@@ -1902,16 +1842,6 @@ pub struct WindowCounts {
     pub monthly: BTreeMap<String, u128>,
     pub hourly_tx_count: i64,
     pub unreadable: BTreeSet<String>,
-}
-
-impl WindowCounts {
-    fn window(&self, window: &str) -> &BTreeMap<String, u128> {
-        match window {
-            "hourly" => &self.hourly,
-            "daily" => &self.daily,
-            _ => &self.monthly,
-        }
-    }
 }
 
 impl Usage {
@@ -1957,29 +1887,26 @@ impl Usage {
             return Usage { all_unreadable: true, ..Usage::default() };
         }
 
-        let counts = |v: Option<&serde_json::Value>| -> WindowCounts {
+        // A recipient's entry has the totals' shape with every field there,
+        // and one key has one entry; a breakdown that breaks either is unknown
+        // as a whole.
+        fn recipient_counts(v: &serde_json::Value) -> Option<WindowCounts> {
             let mut unreadable = BTreeSet::new();
-            let v = v.unwrap_or(&serde_json::Value::Null);
-            WindowCounts {
-                daily: parse_map("daily", v.get("daily"), &mut unreadable),
-                hourly: parse_map("hourly", v.get("hourly"), &mut unreadable),
-                monthly: parse_map("monthly", v.get("monthly"), &mut unreadable),
-                hourly_tx_count: v.get("hourly_tx_count").and_then(|n| n.as_i64()).unwrap_or(0),
-                unreadable,
+            let mut window = |k: &str| v.get(k).filter(|m| m.is_object()).map(|m| parse_map(k, Some(m), &mut unreadable));
+            let (daily, hourly, monthly) = (window("daily")?, window("hourly")?, window("monthly")?);
+            let hourly_tx_count = v.get("hourly_tx_count")?.as_i64()?;
+            Some(WindowCounts { daily, hourly, monthly, hourly_tx_count, unreadable })
+        }
+        let by_recipient = value.get("by_recipient").and_then(|v| v.as_object()).and_then(|map| {
+            let mut out = BTreeMap::new();
+            for (who, v) in map {
+                if out.insert(recipient_key(who), recipient_counts(v)?).is_some() {
+                    return None;
+                }
             }
-        };
+            Some(out)
+        });
         let mut unreadable = BTreeSet::new();
-        let (by_recipient, by_recipient_unreadable) = match value.get("by_recipient").and_then(|v| v.as_object()) {
-            Some(map) => (
-                map.iter()
-                    .map(|(who, v)| {
-                        (recipient_key(who), RecipientUsage { payment: counts(v.get("payment")), other: counts(v.get("other")) })
-                    })
-                    .collect(),
-                false,
-            ),
-            None => (BTreeMap::new(), true),
-        };
         Usage {
             daily: parse_map("daily", value.get("daily"), &mut unreadable),
             hourly: parse_map("hourly", value.get("hourly"), &mut unreadable),
@@ -1991,7 +1918,6 @@ impl Usage {
             unreadable,
             all_unreadable: false,
             by_recipient,
-            by_recipient_unreadable,
         }
     }
 
@@ -2001,24 +1927,13 @@ impl Usage {
     /// that window and token unknown, not smaller.
     fn net_of_exempt(&self, rules: Option<&Rules>) -> Usage {
         let mut net = self.clone();
-        let exempt = rules
-            .and_then(|r| r.recipients.as_ref())
-            .into_iter()
-            .flatten()
-            .filter(|r| r.is_exempt());
-        for rule in exempt {
-            if self.by_recipient_unreadable {
-                // Unknown how much went to it: the totals stand, which counts
-                // the exempt payments against the caps — stricter, never looser.
-                continue;
-            }
-            let Some(sent) = self.by_recipient.get(&recipient_key(&rule.address)) else { continue };
-            let paid = &sent.payment;
-            for bad in &paid.unreadable {
-                net.unreadable.insert(bad.clone());
-            }
-            for (window, total) in [("daily", &mut net.daily), ("hourly", &mut net.hourly), ("monthly", &mut net.monthly)] {
-                for (token, amount) in paid.window(window) {
+        // Unknown how much went to an exempt address: the totals stand, which
+        // counts those payments against the caps — stricter, never looser.
+        let Some(by_recipient) = &self.by_recipient else { return net };
+        for paid in exempt_keys(rules).iter().filter_map(|key| by_recipient.get(key)) {
+            net.unreadable.extend(paid.unreadable.iter().cloned());
+            for (spent, total) in [(&paid.daily, &mut net.daily), (&paid.hourly, &mut net.hourly), (&paid.monthly, &mut net.monthly)] {
+                for (token, amount) in spent {
                     if let Some(t) = total.get_mut(token) {
                         *t = t.saturating_sub(*amount);
                     }
@@ -2273,34 +2188,9 @@ fn evaluate_section(
         None => None,
     };
 
-    // 5a. The destination's own terms ([`RecipientRule`]): its caps hold for
-    //     everything sent to it; an exempt payment leaves the general caps,
-    //     the hourly count and the generic trigger (6, 7, 10) out.
-    let recipient = op.destination().filter(|d| !d.is_empty()).and_then(|d| recipient_rule(rules, d));
-    let mut recipient_ask: Option<String> = None;
-    if let Some(rule) = recipient {
-        let over = match over_rule(rule) {
-            Ok(over) => over,
-            Err(unreadable) => return unreadable,
-        };
-        if rule.has_caps() && matches!(op, Op::Delete { .. }) {
-            return deny(format!(
-                "'{}' has limits of its own in this policy: it cannot take the whole balance as a delete's beneficiary",
-                rule.address
-            ));
-        }
-        if let Some(amt) = amount {
-            match past_recipient_cap(rule, op.token(), amt, usage) {
-                Err(unreadable) => return unreadable,
-                Ok(None) => {}
-                Ok(Some(reason)) => match over {
-                    Unlisted::Refuse => return deny(reason),
-                    Unlisted::Ask => recipient_ask = Some(reason),
-                },
-            }
-        }
-    }
-    let exempt = recipient.is_some_and(RecipientRule::is_exempt) && op.is_exempt_kind();
+    // 5a. A payment on NEAR to an exempt address ([`RecipientRule`]) leaves
+    //     the general caps, the hourly count and the generic trigger (6, 7, 10) out.
+    let exempt = pays_exempt(rules, op);
 
     if exempt {
         // Outside the general caps: nothing of 6 and 7 applies.
@@ -2426,15 +2316,6 @@ fn evaluate_section(
         };
     }
 
-    // 9b. Past a cap of the destination's own whose `over` is `ask`: waits for
-    //     the approvers, as 9a.
-    if let Some(reason) = recipient_ask {
-        return match approval.and_then(|a| a.threshold.as_ref()) {
-            Some(threshold) => Decision::RequiresApproval { threshold: threshold.required() },
-            None => deny(format!("{reason}, and the policy asks its approvers past it but has no approval threshold")),
-        };
-    }
-
     // 10. generic multisig trigger (STATELESS) for fund-moving kinds. An
     //     exempt payment is outside it.
     if op.triggers_generic_approval() && !exempt {
@@ -2463,66 +2344,6 @@ fn evaluate_section(
 
 fn deny(reason: String) -> Decision {
     Decision::Deny { reason }
-}
-
-/// Read a recipient rule's `over`, or refuse naming the word ([`unlisted_rule`]'s posture).
-fn over_rule(rule: &RecipientRule) -> Result<Unlisted, Decision> {
-    match rule.over.as_deref().unwrap_or("refuse") {
-        "refuse" => Ok(Unlisted::Refuse),
-        "ask" => Ok(Unlisted::Ask),
-        other => Err(deny(format!(
-            "this wallet's policy is not readable: recipients.over '{other}' for {} is not one of \
-             refuse, ask. Nothing is signed while a rule cannot be applied — re-save the policy in \
-             the dashboard",
-            rule.address
-        ))),
-    }
-}
-
-/// Whether `amount` of `token` to the rule's address goes past one of its own
-/// caps: `Ok(Some(reason))` past one, `Ok(None)` within all, `Err` a figure we
-/// cannot read. The windows are read only with `usage` (the coordinator's
-/// check); the per-transaction cap always.
-fn past_recipient_cap(rule: &RecipientRule, token: &str, amount: u128, usage: Option<&Usage>) -> Result<Option<String>, Decision> {
-    let Some(limits) = rule.limits.as_ref() else { return Ok(None) };
-    let who = &rule.address;
-    if let Some(limit) = limits.per_transaction.as_ref().and_then(|m| lookup_limit(m, token)) {
-        if amount > limit {
-            return Ok(Some(format!("Per-transaction limit for {who} exceeded for {token}: {amount} > {limit}")));
-        }
-    }
-    let Some(usage) = usage else { return Ok(None) };
-    for (name, window, configured) in [
-        ("Hourly", "hourly", limits.hourly.as_ref()),
-        ("Daily", "daily", limits.daily.as_ref()),
-        ("Monthly", "monthly", limits.monthly.as_ref()),
-    ] {
-        let Some(limit) = configured.and_then(|m| lookup_limit(m, token)) else { continue };
-        let sent = usage.by_recipient.get(&recipient_key(who));
-        let unknown = usage.all_unreadable
-            || usage.by_recipient_unreadable
-            || sent.is_some_and(|s| {
-                let key = format!("{window}:{token}");
-                s.payment.unreadable.contains(&key) || s.other.unreadable.contains(&key)
-            });
-        if unknown {
-            return Err(deny(format!(
-                "what this wallet sent to {who} could not be read, so its {window} limit for {token} \
-                 cannot be applied. Nothing is signed while a rule cannot be applied — this is our \
-                 stored figure rather than anything in the policy, so it needs an operator, not a re-save"
-            )));
-        }
-        let spent = sent
-            .map(|s| {
-                let of = |c: &WindowCounts| c.window(window).get(token).copied().unwrap_or(0);
-                of(&s.payment).saturating_add(of(&s.other))
-            })
-            .unwrap_or(0);
-        if spent.saturating_add(amount) > limit {
-            return Ok(Some(format!("{name} limit for {who} exceeded for {token}: {spent} + {amount} > {limit}")));
-        }
-    }
-    Ok(None)
 }
 
 /// Core evaluation of a `w_execute_extension` call: decode the nested request
@@ -2627,21 +2448,6 @@ fn evaluate_extension_call(
                     "promise {promise_index}: {role} '{dest}' is not permitted by the address rules"
                 )));
             }
-        }
-    }
-
-    // An address with caps of its own is paid by a plain payment, where its
-    // terms are read; inside an extension request they would not be.
-    let mut paid: Vec<(usize, &str)> = fx.receivers.iter().enumerate().map(|(i, r)| (i, r.as_str())).collect();
-    paid.extend(fx.token_moves.iter().map(|m| (m.promise_index, m.recipient.as_str())));
-    paid.extend(fx.refund_tos.iter().map(|(i, r)| (*i, r.as_str())));
-    paid.extend(fx.storage_registrations.iter().filter_map(|s| s.account.as_deref().map(|a| (s.promise_index, a))));
-    for (promise_index, dest) in paid {
-        if recipient_rule(rules, dest).is_some_and(RecipientRule::has_caps) {
-            return Some(deny(format!(
-                "promise {promise_index}: '{dest}' has limits of its own in this policy: pay it with a plain \
-                 transfer, not inside an extension request"
-            )));
         }
     }
 
@@ -2768,9 +2574,9 @@ enum AddressMode {
 /// cannot be read.
 ///
 /// Absent means `whitelist` (the documented default). Anything else is read at
-/// its STRICTEST, never dropped: falling through to allow meant a single typo —
-/// `allowlist` for `whitelist` — silently switched the filter off entirely,
-/// with the policy still listing the addresses it was no longer enforcing.
+/// its STRICTEST, never dropped: falling through to allow would let a single
+/// typo — `allowlist` for `whitelist` — switch the filter off silently, with
+/// the policy still listing the addresses it does not enforce.
 /// The owner is told WHICH word, because the policy is encrypted and nothing
 /// else will ever show it to them; and the message says what to do, because the
 /// alternative is a wall with no door.
@@ -2859,9 +2665,6 @@ fn runs_without_approvers(approval: &Approval, op: &Op, amount: Option<u128>, us
 /// Both sides must have the EVM shape: a listed entry of another shape is never
 /// matched loosely.
 fn same_address(listed: &str, dest: &str) -> bool {
-    fn is_evm(s: &str) -> bool {
-        s.len() == 42 && s.starts_with("0x") && s.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
-    }
     if is_evm(listed) && is_evm(dest) {
         return listed.eq_ignore_ascii_case(dest);
     }
@@ -2945,21 +2748,13 @@ fn door_token_note(op: &Op) -> &'static str {
 /// `None`, and the cap that was meant to be the wallet's tightest became no cap
 /// at all.
 fn unreadable_limit(rules: Option<&Rules>) -> Option<Decision> {
-    let general = rules.and_then(|r| r.limits.as_ref()).map(|limits| {
-        vec![
-            ("per_transaction", limits.per_transaction.as_ref()),
-            ("daily", limits.daily.as_ref()),
-            ("hourly", limits.hourly.as_ref()),
-            ("monthly", limits.monthly.as_ref()),
-        ]
-    });
-    let own = rules
-        .and_then(|r| r.recipients.as_ref())
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r.limits.as_ref())
-        .flat_map(|l| l.windows());
-    for (window, map) in general.into_iter().flatten().chain(own) {
+    let limits = rules.and_then(|r| r.limits.as_ref())?;
+    for (window, map) in [
+        ("per_transaction", limits.per_transaction.as_ref()),
+        ("daily", limits.daily.as_ref()),
+        ("hourly", limits.hourly.as_ref()),
+        ("monthly", limits.monthly.as_ref()),
+    ] {
         let Some(map) = map else { continue };
         for (token, raw) in map {
             if raw.parse::<u128>().is_err() {
@@ -7022,18 +6817,14 @@ mod tests {
     }
     // ── recipient rules ─────────────────────────────────────────────────────
 
-    /// A cold wallet contract, a hot working account, the owner and a stranger.
-    fn pair_policy(over: &str) -> Policy {
+    /// A cold wallet contract the money returns to, the owner and a stranger.
+    fn return_policy() -> Policy {
         policy_from(json!({
             "rules": {
-                "addresses": { "list": ["0scold", "hot.near", "bob.near"] },
+                "addresses": { "list": ["0scold", "bob.near"] },
                 "limits": { "per_transaction": { "native": "100" }, "daily": { "native": "200" } },
                 "rate_limit": { "max_per_hour": 2 },
-                "recipients": [
-                    { "address": "0scold", "exempt": true },
-                    { "address": "hot.near", "exempt": true,
-                      "limits": { "daily": { "native": "500" } }, "over": over }
-                ]
+                "recipients": [ { "address": "0scold", "exempt": true } ]
             },
             "approval": { "threshold": 1, "approvers": [{"id": "o.near"}] }
         }))
@@ -7047,11 +6838,16 @@ mod tests {
         Usage::from_current_usage(&json)
     }
 
+    fn paid(daily: &str, count: i64) -> serde_json::Value {
+        json!({ "daily": { "native": daily }, "hourly": { "native": daily }, "monthly": { "native": daily },
+                "hourly_tx_count": count })
+    }
+
     /// Back to the cold wallet: no cap, no count, no approver — after the day's
     /// limit and the hour's count are spent.
     #[test]
     fn a_payment_to_an_exempt_address_is_outside_the_general_caps() {
-        let p = pair_policy("ask");
+        let p = return_policy();
         let full = spent(json!({ "daily": { "native": "200" }, "hourly": {}, "monthly": {},
                                  "hourly_tx_count": 5, "by_recipient": {} }));
         assert_eq!(evaluate(&p, &pay("0scold", "1000"), Some(&full), 0), Decision::Allow);
@@ -7062,141 +6858,98 @@ mod tests {
         assert!(matches!(evaluate(&p, &pay("bob.near", "1"), Some(&full), 0), Decision::Deny { .. }));
         let none = spent(json!({ "daily": {}, "hourly": {}, "monthly": {}, "hourly_tx_count": 0, "by_recipient": {} }));
         assert_eq!(evaluate(&p, &pay("bob.near", "1"), Some(&none), 0), Decision::RequiresApproval { threshold: 1 });
+        // Exempt is not listed: the address filter still holds.
+        let unlisted = policy_from(json!({ "rules": { "addresses": { "list": ["bob.near"] },
+            "recipients": [ { "address": "0scold", "exempt": true } ] } }));
+        assert!(matches!(evaluate(&unlisted, &pay("0scold", "1"), None, 0), Decision::Deny { .. }));
     }
 
-    /// What went to exempt addresses is taken off the totals the general caps read.
+    /// What went to exempt addresses is taken off the totals the general caps
+    /// read; what cannot be read is never taken off.
     #[test]
     fn exempt_payments_do_not_use_up_the_general_caps() {
         let p = policy_from(json!({ "rules": {
             "addresses": { "mode": "none" },
             "limits": { "daily": { "native": "200" } },
             "rate_limit": { "max_per_hour": 2 },
-            "recipients": [ { "address": "0scold", "exempt": true } ] } }));
-        let u = spent(json!({
-            "daily": { "native": "1150" }, "hourly": { "native": "1150" }, "monthly": { "native": "1150" },
-            "hourly_tx_count": 3,
-            "by_recipient": { "0scold": { "payment": { "daily": { "native": "1000" }, "hourly": { "native": "1000" },
-                                                       "monthly": { "native": "1000" }, "hourly_tx_count": 2 } } } }));
-        // 150 counted, one transaction counted.
+            "recipients": [ { "address": "0scold", "exempt": true }, { "address": "0scold", "exempt": true } ] } }));
+        let totals = json!({ "daily": { "native": "1150" }, "hourly": { "native": "1150" },
+                             "monthly": { "native": "1150" }, "hourly_tx_count": 3 });
+        let with = |by: serde_json::Value| {
+            let mut u = totals.clone();
+            u["by_recipient"] = by;
+            spent(u)
+        };
+        // 150 counted, one transaction counted — the address once, though named twice.
+        let u = with(json!({ "0scold": paid("1000", 2) }));
         assert_eq!(evaluate(&p, &pay("bob.near", "50"), Some(&u), 0), Decision::Allow);
         assert!(matches!(evaluate(&p, &pay("bob.near", "51"), Some(&u), 0), Decision::Deny { .. }));
         // A call's deposit to the exempt address is not a payment to it: counted, and held.
         let call = Op::Call { to: "0scold".into(), method: "m".into(), args_base64: "e30=".into(),
                               gas: "30000000000000".into(), deposit: "60".into() };
         assert!(matches!(evaluate(&p, &call, Some(&u), 0), Decision::Deny { .. }));
-        // Without by_recipient nothing is taken off: stricter, never looser.
-        let blind = spent(json!({ "daily": { "native": "150" }, "hourly": {}, "monthly": {}, "hourly_tx_count": 0 }));
-        assert!(matches!(evaluate(&p, &pay("bob.near", "51"), Some(&blind), 0), Decision::Deny { .. }));
-    }
-
-    /// The hot wallet's own cap: within it free, past it asked or refused.
-    #[test]
-    fn a_cap_of_its_own_asks_or_refuses() {
-        let at = |sent: &str| spent(json!({ "daily": {}, "hourly": {}, "monthly": {}, "hourly_tx_count": 0,
-            "by_recipient": { "hot.near": { "payment": { "daily": { "native": sent } } } } }));
-        let ask = pair_policy("ask");
-        assert_eq!(evaluate(&ask, &pay("hot.near", "100"), Some(&at("400")), 0), Decision::Allow);
-        assert_eq!(evaluate(&ask, &pay("hot.near", "101"), Some(&at("400")), 0), Decision::RequiresApproval { threshold: 1 });
-        let refuse = pair_policy("refuse");
-        match evaluate(&refuse, &pay("hot.near", "101"), Some(&at("400")), 0) {
-            Decision::Deny { reason } => assert!(reason.contains("Daily limit for hot.near"), "{reason}"),
+        // Without a breakdown, or with an entry short of a field, nothing is taken off.
+        let gross = spent(totals.clone());
+        assert!(matches!(evaluate(&p, &pay("bob.near", "1"), Some(&gross), 0), Decision::Deny { .. }));
+        let short = with(json!({ "0scold": { "daily": { "native": "1000" }, "hourly": {}, "hourly_tx_count": 2 } }));
+        assert!(short.by_recipient.is_none());
+        assert!(matches!(evaluate(&p, &pay("bob.near", "1"), Some(&short), 0), Decision::Deny { .. }));
+        // An exempt figure that cannot be read makes the general one unknown.
+        let bad = with(json!({ "0scold": { "daily": { "native": "x" }, "hourly": {}, "monthly": {}, "hourly_tx_count": 0 } }));
+        match evaluate(&p, &pay("bob.near", "1"), Some(&bad), 0) {
+            Decision::Deny { reason } => assert!(reason.contains("could not be read"), "{reason}"),
             other => panic!("{other:?}"),
         }
-        // The keystore alone (no usage) holds no window.
-        assert_eq!(evaluate(&refuse, &pay("hot.near", "10000"), None, 0), Decision::Allow);
-        // A figure we cannot read refuses.
-        let blind = spent(json!({ "daily": {}, "hourly": {}, "monthly": {}, "hourly_tx_count": 0 }));
-        assert!(matches!(evaluate(&refuse, &pay("hot.near", "1"), Some(&blind), 0), Decision::Deny { .. }));
-        let bad = spent(json!({ "daily": {}, "hourly": {}, "monthly": {}, "hourly_tx_count": 0,
-            "by_recipient": { "hot.near": { "other": { "daily": { "native": "x" } } } } }));
-        assert!(matches!(evaluate(&refuse, &pay("hot.near", "1"), Some(&bad), 0), Decision::Deny { .. }));
     }
 
-    /// A tighter cap, not exempt: counted in both, over every kind sent to it.
+    /// An EVM address is one key in any case; two entries of it leave the
+    /// breakdown unknown.
     #[test]
-    fn a_tighter_cap_holds_over_every_kind() {
-        let p = policy_from(json!({ "rules": {
-            "addresses": { "mode": "none" },
-            "limits": { "daily": { "native": "1000" } },
-            "recipients": [ { "address": "risky.near", "limits": { "per_transaction": { "*": "10" } } } ] } }));
-        assert!(matches!(evaluate(&p, &pay("risky.near", "11"), None, 0), Decision::Deny { .. }));
-        let call = Op::Call { to: "risky.near".into(), method: "m".into(), args_base64: "e30=".into(),
-                              gas: "30000000000000".into(), deposit: "11".into() };
-        assert!(matches!(evaluate(&p, &call, None, 0), Decision::Deny { .. }));
-        assert_eq!(evaluate(&p, &pay("risky.near", "10"), None, 0), Decision::Allow);
-    }
-
-    /// An EVM address is one key in any case: the rule, the counter and the destination.
-    #[test]
-    fn an_evm_recipient_matches_in_any_case() {
+    fn an_evm_recipient_is_one_key_in_any_case() {
         let lower = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
         let upper = "0xABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD";
-        let p = policy_from(json!({ "rules": { "addresses": { "mode": "none" },
-            "recipients": [ { "address": upper, "limits": { "daily": { "native": "5" } } } ] },
-            "capabilities": { "cross_chain_withdraw": { "allowed": true } } }));
         let u = spent(json!({ "daily": {}, "hourly": {}, "monthly": {}, "hourly_tx_count": 0,
-            "by_recipient": { upper: { "payment": { "daily": { "native": "4" } } } } }));
-        let op = |amount: &str| Op::CrossChainWithdraw { to: lower.into(), amount: amount.into(),
-                                                         token: "native".into(), chain: "eth".into() };
-        // Counted under the address; not a NEAR payment, so never taken off the totals.
-        assert_eq!(usage_target(&op("1")), UsageTarget { recipient: Some(lower.into()), payment: false });
-        assert_eq!(evaluate(&p, &op("1"), Some(&u), 0), Decision::Allow);
-        assert!(matches!(evaluate(&p, &op("2"), Some(&u), 0), Decision::Deny { .. }));
+            "by_recipient": { lower: paid("4", 1), upper: paid("5", 1) } }));
+        assert!(u.by_recipient.is_none());
+        assert_eq!(payment_recipient(&pay(upper, "1")), Some(lower.to_string()));
+        assert!(same_address(upper, lower) && !same_address("Bob.near", "bob.near"));
     }
 
-    /// An exempt address is exempt on NEAR only: the same string on another
-    /// chain is held to every cap. A delete to an address with caps is refused,
-    /// and a typo in a rule refuses the policy instead of dropping a cap.
+    /// Exempt on NEAR only: the same string on another chain is held to every
+    /// cap. An entry says nothing but `exempt`; anything else refuses the policy.
     #[test]
-    fn exemption_stays_on_near_and_caps_are_not_walked_around() {
+    fn exemption_stays_on_near() {
         let evm = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd";
         let p = policy_from(json!({ "rules": {
             "addresses": { "mode": "none" },
             "limits": { "per_transaction": { "native": "10" } },
-            "recipients": [ { "address": evm, "exempt": true },
-                            { "address": "risky.near", "limits": { "daily": { "native": "5" } } } ] },
+            "recipients": [ { "address": evm, "exempt": true } ] },
             "capabilities": { "cross_chain_withdraw": { "allowed": true } } }));
         let cross = Op::CrossChainWithdraw { to: evm.into(), amount: "11".into(), token: "native".into(), chain: "arb".into() };
         assert!(matches!(evaluate(&p, &cross, None, 0), Decision::Deny { .. }));
-        assert_eq!(usage_target(&cross).payment, false);
+        assert_eq!(payment_recipient(&cross), None);
         assert_eq!(evaluate(&p, &pay(evm, "11"), None, 0), Decision::Allow);
-        let delete = Op::Delete { beneficiary: "risky.near".into() };
-        match evaluate(&p, &delete, None, 0) {
-            Decision::Deny { reason } => assert!(reason.contains("limits of its own"), "{reason}"),
-            other => panic!("{other:?}"),
+        for entry in [
+            json!({ "address": "x.near", "exempt": true, "limits": { "daily": { "native": "5" } } }),
+            json!({ "address": "x.near" }),
+        ] {
+            let parsed: Result<Policy, _> = serde_json::from_value(json!({ "rules": { "recipients": [entry] } }));
+            assert!(parsed.is_err());
         }
-        let typo: Result<Policy, _> = serde_json::from_value(json!({ "rules": {
-            "recipients": [ { "address": "x.near", "exempt": true, "limits": { "dayly": { "native": "5" } } } ] } }));
-        assert!(typo.is_err());
-        let typo: Result<Policy, _> = serde_json::from_value(json!({ "rules": {
-            "recipients": [ { "address": "x.near", "exempt": true, "limit": { "daily": { "native": "5" } } } ] } }));
-        assert!(typo.is_err());
     }
 
     #[test]
     fn recipient_rules_are_checked_when_stored() {
-        let quorum = json!({ "threshold": 1, "approvers": [{"id": "a"}] });
-        let store = |rules: serde_json::Value, approval: Option<serde_json::Value>| {
-            let mut v = json!({ "rules": rules });
-            if let Some(a) = approval { v["approval"] = a; }
-            policy_is_storable(&policy_from(v))
-        };
+        let store = |rules: serde_json::Value| policy_is_storable(&policy_from(json!({ "rules": rules })));
         let with = |entry: serde_json::Value| json!({ "addresses": { "list": ["x.near"] }, "recipients": [entry] });
-        assert!(store(with(json!({ "address": "x.near", "exempt": true })), None).is_ok());
-        assert!(store(with(json!({ "address": "y.near", "exempt": true })), None).unwrap_err().contains("does not list"));
+        assert!(store(with(json!({ "address": "x.near", "exempt": true }))).is_ok());
+        assert!(store(with(json!({ "address": "y.near", "exempt": true }))).unwrap_err().contains("does not list"));
         assert!(store(json!({ "addresses": { "mode": "blacklist", "list": ["x.near"] },
-                              "recipients": [{ "address": "x.near", "exempt": true }] }), None).unwrap_err().contains("blacklist"));
-        assert!(store(with(json!({ "address": "x.near" })), None).unwrap_err().contains("sets nothing"));
-        assert!(store(with(json!({ "address": "x.near", "limits": { "daily": { "native": "0.5" } } })), None)
-            .unwrap_err().contains("whole number"));
-        let ask = json!({ "address": "x.near", "limits": { "daily": { "native": "5" } }, "over": "ask" });
-        assert!(store(with(ask.clone()), None).unwrap_err().contains("nobody to ask"));
-        assert!(store(with(ask), Some(quorum.clone())).is_ok());
-        assert!(store(with(json!({ "address": "x.near", "exempt": true, "over": "prompt" })), None).unwrap_err().contains("no limits of its own"));
-        assert!(store(with(json!({ "address": "x.near", "limits": { "daily": { "native": "1" } }, "over": "prompt" })), None)
-            .unwrap_err().contains("not one of"));
+                              "recipients": [{ "address": "x.near", "exempt": true }] })).unwrap_err().contains("blacklist"));
+        assert!(store(with(json!({ "address": "x.near", "exempt": false }))).unwrap_err().contains("not exempt"));
+        assert!(store(with(json!({ "address": "", "exempt": true }))).unwrap_err().contains("no address"));
         assert!(store(json!({ "addresses": { "list": ["x.near"] },
-                              "recipients": [{ "address": "x.near", "exempt": true }, { "address": "x.near", "exempt": true }] }), None)
+                              "recipients": [{ "address": "x.near", "exempt": true }, { "address": "x.near", "exempt": true }] }))
             .unwrap_err().contains("twice"));
     }
 }
