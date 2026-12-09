@@ -433,25 +433,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "custody-core"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "base64 0.22.1",
- "borsh",
- "ed25519-dalek",
- "hex",
- "hkdf",
- "hmac",
- "ml-dsa",
- "serde",
- "sha2 0.10.9",
- "sha3 0.10.9",
- "x-wing",
- "zeroize",
-]
-
-[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1885,6 +1866,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "outlayer-custody"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "borsh",
+ "ed25519-dalek",
+ "hex",
+ "hkdf",
+ "hmac",
+ "ml-dsa",
+ "serde",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "x-wing",
+ "zeroize",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2463,12 +2463,12 @@ dependencies = [
  "arbitrary",
  "base64 0.22.1",
  "bs58 0.5.1",
- "custody-core",
  "defuse-near-promise",
  "defuse-wallet",
  "ed25519-dalek",
  "hex",
  "near-crypto",
+ "outlayer-custody",
  "rand",
  "reqwest",
  "serde",
