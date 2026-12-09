@@ -15,7 +15,10 @@ use std::str::FromStr;
 
 pub mod access_limits;
 pub mod binding;
+pub mod code_hash;
 pub mod contract_vote;
+pub mod custody_op;
+pub use custody_core;
 pub mod hos;
 pub mod secrets_ref;
 pub mod signer_key;
@@ -269,7 +272,7 @@ pub fn verify_strict(sig: &Signature, data: &[u8], pk: &PublicKey) -> bool {
 ///
 /// # Arguments
 /// * `client` - reqwest HTTP client
-/// * `rpc_url` - NEAR RPC URL (e.g., "https://rpc.mainnet.near.org")
+/// * `rpc_url` - NEAR RPC URL (e.g., "https://rpc.mainnet.fastnear.com")
 /// * `account_id` - operator account where register-contract is deployed (e.g., "worker.outlayer.near")
 /// * `public_key` - "ed25519:..." format
 pub async fn check_access_key_on_contract(
@@ -361,7 +364,7 @@ fn admits_session(result: &serde_json::Value) -> bool {
 /// Retries up to 3 times with 3s delay when key is not found (may not be visible yet).
 ///
 /// # Arguments
-/// * `rpc_url` - NEAR RPC URL (e.g., "https://rpc.mainnet.near.org")
+/// * `rpc_url` - NEAR RPC URL (e.g., "https://rpc.mainnet.fastnear.com")
 /// * `account_id` - operator account (e.g., "worker.outlayer.near")
 /// * `public_key` - "ed25519:..." format
 pub async fn check_access_key_with_retry(

@@ -50,12 +50,43 @@ impl VoteVerb {
     }
 }
 
+/// How long an approval lives: from its creation to its `valid_until`.
+pub const APPROVAL_WINDOW_SECS: u64 = 24 * 60 * 60;
+
+/// How far a vote's `valid_until` may stand past [`APPROVAL_WINDOW_SECS`]
+/// from now, for the clocks of the API that sets it and the keystore that
+/// judges it.
+pub const VOTE_CLOCK_MARGIN_SECS: u64 = 300;
+
 /// The exact string a vote authorizes, whatever proves it: the NEP-413 message
 /// a key holder signs, and the payload a contract wallet's resolver must
 /// answer. Binds the vote to the approval, to THIS wallet (a vote collected
-/// for wallet A cannot be replayed onto wallet B) and to the canonical request.
-pub fn vote_message(verb: VoteVerb, approval_id: &str, wallet_pubkey: &str, request_hash: &str) -> String {
-    format!("{}:{}:{}:{}", verb.as_str(), approval_id, wallet_pubkey, request_hash)
+/// for wallet A cannot be replayed onto wallet B), to the canonical request,
+/// and to the time the approval ends (`valid_until`, unix seconds): after it
+/// the vote counts for nothing, whoever holds it.
+pub fn vote_message(
+    verb: VoteVerb,
+    approval_id: &str,
+    wallet_pubkey: &str,
+    request_hash: &str,
+    valid_until: u64,
+) -> String {
+    format!("{}:{}:{}:{}:{}", verb.as_str(), approval_id, wallet_pubkey, request_hash, valid_until)
+}
+
+/// Whether votes that name `valid_until` may count at `now` (both unix
+/// seconds): not from `valid_until` on, and not when it stands further ahead
+/// than an approval lives — such a vote was not asked for by an approval.
+pub fn votes_in_time(valid_until: u64, now: u64) -> Result<(), String> {
+    if now >= valid_until {
+        return Err(format!("the approval's votes expired at {valid_until} (unix seconds); ask the approvers again"));
+    }
+    if valid_until > now.saturating_add(APPROVAL_WINDOW_SECS + VOTE_CLOCK_MARGIN_SECS) {
+        return Err(format!(
+            "the approval's votes name {valid_until} (unix seconds), further ahead than an approval lives ({APPROVAL_WINDOW_SECS} s)"
+        ));
+    }
+    Ok(())
 }
 
 /// What a policy says about one account as an approver, read over EVERY entry
@@ -474,18 +505,37 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const EXPECTED: &str = "approve:example-approval-id:ed25519:example-wallet-key:example-request-hash";
+    const EXPECTED: &str = "approve:example-approval-id:ed25519:example-wallet-key:example-request-hash:1800086400";
 
     #[test]
     fn the_vote_message_is_one_string_for_every_proof() {
         assert_eq!(
-            vote_message(VoteVerb::Approve, "example-approval-id", "ed25519:example-wallet-key", "example-request-hash"),
+            vote_message(
+                VoteVerb::Approve,
+                "example-approval-id",
+                "ed25519:example-wallet-key",
+                "example-request-hash",
+                1_800_086_400
+            ),
             EXPECTED
         );
-        assert_eq!(
-            vote_message(VoteVerb::Reject, "a", "ed25519:w", "h"),
-            "reject:a:ed25519:w:h"
-        );
+        assert_eq!(vote_message(VoteVerb::Reject, "a", "ed25519:w", "h", 7), "reject:a:ed25519:w:h:7");
+    }
+
+    #[test]
+    fn votes_count_only_inside_their_approvals_time() {
+        let now = 1_800_000_000;
+        assert!(votes_in_time(now + 1, now).is_ok());
+        assert!(votes_in_time(now + APPROVAL_WINDOW_SECS, now).is_ok());
+        assert!(votes_in_time(now + APPROVAL_WINDOW_SECS + VOTE_CLOCK_MARGIN_SECS, now).is_ok());
+        // from valid_until on, the votes are spent
+        assert!(votes_in_time(now, now).unwrap_err().contains("expired"));
+        assert!(votes_in_time(now - 1, now).unwrap_err().contains("expired"));
+        assert!(votes_in_time(0, now).is_err());
+        // a time further ahead than an approval lives was not set by one
+        let far = now + APPROVAL_WINDOW_SECS + VOTE_CLOCK_MARGIN_SECS + 1;
+        assert!(votes_in_time(far, now).unwrap_err().contains("further ahead"));
+        assert!(votes_in_time(u64::MAX, now).is_err());
     }
 
     #[test]

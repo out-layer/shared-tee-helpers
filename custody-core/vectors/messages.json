@@ -1,0 +1,133 @@
+{
+  "signing": "ML-DSA-65 (FIPS 204), pure, empty context, deterministic (rnd = 32 zero bytes); a key is ML-DSA.KeyGen_internal of its 32-byte seed",
+  "digests": "a *_signature_sha256 is SHA-256 of the 3309 raw bytes; proof_sha256 is SHA-256 of the proof's text, `{\"agent\":{\"public_key\":…,\"signature\":…},\"tee\":{…}}` in padded base64 with no whitespace",
+  "agent_seed": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "tee_seed": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2",
+  "agent_public_key_sha256": "bfc40754a739fb74e9e798e1fba2aa6cbdfd41312f161ed9f06d33b50bd96905",
+  "tee_public_key_sha256": "e60979ed478b13efe2ac0e250d167cc878c427e2a761cfe418a81d57ec86be0a",
+  "public_key": "ced649c035b7743ac371cb48ae1f46980c1ab76ad097d903c5ef798b71e7a382e5e68593b75839c3ff221e853688bc9b726ebecc90c135f8485ffc8c2663181b",
+  "cases": [
+    {
+      "name": "a transfer of NEAR",
+      "message": {
+        "chain_id": "mainnet",
+        "signer_id": "trader.alice.near",
+        "nonce": 0,
+        "created_at_ns": "1800000000123456789",
+        "promise": {
+          "receiver_id": "bob.near",
+          "action": {
+            "action": "transfer",
+            "amount": "1000000000000000000000000"
+          }
+        }
+      },
+      "borsh": "00070000006d61696e6e6574110000007472616465722e616c6963652e6e6561720000000015cd0f9b76e2fa1858020000000000000100000008000000626f622e6e656172000100000003000000a1edccce1bc2d3000000000000",
+      "hash": "f560c66617847cfe009fe1f6e600ee29ab3e77cb8724b0a1b46e6c22503b5200",
+      "contract_json": "{\"chain_id\":\"mainnet\",\"signer_id\":\"trader.alice.near\",\"nonce\":0,\"created_at\":\"2027-01-15T08:00:00.123456789Z\",\"timeout_secs\":600,\"request\":{\"external\":[{\"receiver_id\":\"bob.near\",\"actions\":[{\"action\":\"transfer\",\"payload\":{\"amount\":\"1000000000000000000000000\"}}]}]}}",
+      "agent_signature_sha256": "68caae918befd447cd1bdddc688f2eb2a19e9b9005acdd39653a4ae591b36558",
+      "tee_signature_sha256": "7f9e9d17ca874f679d94b37a4a0050abab556babb991c99e4b161b941868371f",
+      "proof_sha256": "5435f9b967b998c1b4d2f65b6e1eccf31d730f4c5cb9dbc119b24404d9cd4a07"
+    },
+    {
+      "name": "a call",
+      "message": {
+        "chain_id": "mainnet",
+        "signer_id": "trader.alice.near",
+        "nonce": 1,
+        "created_at_ns": "1800000000123456789",
+        "promise": {
+          "receiver_id": "app.near",
+          "action": {
+            "action": "function_call",
+            "function_name": "do_it",
+            "args": "eyJ4IjoxfQ==",
+            "deposit": "1",
+            "gas": "30000000000000"
+          }
+        }
+      },
+      "borsh": "00070000006d61696e6e6574110000007472616465722e616c6963652e6e6561720100000015cd0f9b76e2fa18580200000000000001000000080000006170702e6e65617200010000000205000000646f5f6974070000007b2278223a317d0100000000000000000000000000000000e057eb481b00000000000000000000",
+      "hash": "8e413c5c4652006611ffec69cb80ee5bfc2d8cb7c0900df1c2ebf2d4406ff7cf",
+      "contract_json": "{\"chain_id\":\"mainnet\",\"signer_id\":\"trader.alice.near\",\"nonce\":1,\"created_at\":\"2027-01-15T08:00:00.123456789Z\",\"timeout_secs\":600,\"request\":{\"external\":[{\"receiver_id\":\"app.near\",\"actions\":[{\"action\":\"function_call\",\"payload\":{\"function_name\":\"do_it\",\"args\":\"eyJ4IjoxfQ==\",\"deposit\":\"1\",\"gas\":\"30000000000000\",\"gas_weight\":\"0\"}}]}]}}",
+      "agent_signature_sha256": "f04251e9c3d54339b28f0e518839782eb6e51b029b6f76680e92923a1a9f54fc",
+      "tee_signature_sha256": "46bbca75dcf5464a6f85431909e3febfb27708993184104739de1f683aef1b56",
+      "proof_sha256": "cdc595aa879e6156dedcbc561165b83516fd886a071438e940126b0755fc37cd"
+    },
+    {
+      "name": "a call with empty arguments and the largest numbers",
+      "message": {
+        "chain_id": "mainnet",
+        "signer_id": "trader.alice.near",
+        "nonce": 2,
+        "created_at_ns": "1800000000123456789",
+        "promise": {
+          "receiver_id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "action": {
+            "action": "function_call",
+            "function_name": "m",
+            "args": "",
+            "deposit": "340282366920938463463374607431768211455",
+            "gas": "250000000000000"
+          }
+        }
+      },
+      "borsh": "00070000006d61696e6e6574110000007472616465722e616c6963652e6e6561720200000015cd0f9b76e2fa185802000000000000010000004000000066666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666000100000002010000006d00000000ffffffffffffffffffffffffffffffff00a031a95fe300000000000000000000",
+      "hash": "8afe3d67c3ded39865f250ea5a48071e07ec1cd70ce08f36b3b59f74a60c750c",
+      "contract_json": "{\"chain_id\":\"mainnet\",\"signer_id\":\"trader.alice.near\",\"nonce\":2,\"created_at\":\"2027-01-15T08:00:00.123456789Z\",\"timeout_secs\":600,\"request\":{\"external\":[{\"receiver_id\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"actions\":[{\"action\":\"function_call\",\"payload\":{\"function_name\":\"m\",\"args\":\"\",\"deposit\":\"340282366920938463463374607431768211455\",\"gas\":\"250000000000000\",\"gas_weight\":\"0\"}}]}]}}",
+      "agent_signature_sha256": "b6b350326216af0de924fae684165c4e9595fbc89d69e106edbdf360f11098ea",
+      "tee_signature_sha256": "23ffb7f7b92c8a067a29b5a67f6bd5edbc933605f94ede4f6237b59d95c94b24",
+      "proof_sha256": "5eebe3eb696f8968cf5b90da2c2d8ddbf12ca0ff66676ece87318634dbfcaaef"
+    },
+    {
+      "name": "a transfer inside NEAR Intents",
+      "message": {
+        "chain_id": "mainnet",
+        "signer_id": "trader.alice.near",
+        "nonce": 3,
+        "created_at_ns": "1800000000123456789",
+        "promise": {
+          "receiver_id": "intents.near",
+          "action": {
+            "action": "function_call",
+            "function_name": "mt_transfer",
+            "args": "eyJyZWNlaXZlcl9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJ0b2tlbl9pZCI6Im5lcDE0MTp3cmFwLm5lYXIiLCJhbW91bnQiOiI1MDAwIn0=",
+            "deposit": "1",
+            "gas": "30000000000000"
+          }
+        }
+      },
+      "borsh": "00070000006d61696e6e6574110000007472616465722e616c6963652e6e6561720300000015cd0f9b76e2fa185802000000000000010000000c000000696e74656e74732e6e6561720001000000020b0000006d745f7472616e73666572800000007b2272656365697665725f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030222c22746f6b656e5f6964223a226e65703134313a777261702e6e656172222c22616d6f756e74223a2235303030227d0100000000000000000000000000000000e057eb481b00000000000000000000",
+      "hash": "7e4483104a25f351845d3bb6b6f9736a27dadb11f81fb7a5f10886f4a5cee5fe",
+      "contract_json": "{\"chain_id\":\"mainnet\",\"signer_id\":\"trader.alice.near\",\"nonce\":3,\"created_at\":\"2027-01-15T08:00:00.123456789Z\",\"timeout_secs\":600,\"request\":{\"external\":[{\"receiver_id\":\"intents.near\",\"actions\":[{\"action\":\"function_call\",\"payload\":{\"function_name\":\"mt_transfer\",\"args\":\"eyJyZWNlaXZlcl9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAiLCJ0b2tlbl9pZCI6Im5lcDE0MTp3cmFwLm5lYXIiLCJhbW91bnQiOiI1MDAwIn0=\",\"deposit\":\"1\",\"gas\":\"30000000000000\",\"gas_weight\":\"0\"}}]}]}}",
+      "agent_signature_sha256": "41beef0975db7e4445f7d285f5343898b69f5f6d87c267e9964f120dbe19bd1a",
+      "tee_signature_sha256": "400328d5e0dab7b2967ff67ac32e87efba282fff791081471e5c73bef41bfc8b",
+      "proof_sha256": "70c53cae66dcc4fd105673014c7d786b07588d741099648fd902196899349d9f"
+    },
+    {
+      "name": "a withdrawal from NEAR Intents to NEAR",
+      "message": {
+        "chain_id": "mainnet",
+        "signer_id": "trader.alice.near",
+        "nonce": 4,
+        "created_at_ns": "1800000000123456789",
+        "promise": {
+          "receiver_id": "intents.near",
+          "action": {
+            "action": "function_call",
+            "function_name": "ft_withdraw",
+            "args": "eyJ0b2tlbiI6InVzZHQudGV0aGVyLXRva2VuLm5lYXIiLCJyZWNlaXZlcl9pZCI6ImJvYi5uZWFyIiwiYW1vdW50IjoiNyJ9",
+            "deposit": "1",
+            "gas": "80000000000000"
+          }
+        }
+      },
+      "borsh": "00070000006d61696e6e6574110000007472616465722e616c6963652e6e6561720400000015cd0f9b76e2fa185802000000000000010000000c000000696e74656e74732e6e6561720001000000020b00000066745f7769746864726177480000007b22746f6b656e223a22757364742e7465746865722d746f6b656e2e6e656172222c2272656365697665725f6964223a22626f622e6e656172222c22616d6f756e74223a2237227d0100000000000000000000000000000000009573c24800000000000000000000",
+      "hash": "e74f74437d4c04f496bc95605291db4e9100ff8e3b4035d76ec65465cf313c85",
+      "contract_json": "{\"chain_id\":\"mainnet\",\"signer_id\":\"trader.alice.near\",\"nonce\":4,\"created_at\":\"2027-01-15T08:00:00.123456789Z\",\"timeout_secs\":600,\"request\":{\"external\":[{\"receiver_id\":\"intents.near\",\"actions\":[{\"action\":\"function_call\",\"payload\":{\"function_name\":\"ft_withdraw\",\"args\":\"eyJ0b2tlbiI6InVzZHQudGV0aGVyLXRva2VuLm5lYXIiLCJyZWNlaXZlcl9pZCI6ImJvYi5uZWFyIiwiYW1vdW50IjoiNyJ9\",\"deposit\":\"1\",\"gas\":\"80000000000000\",\"gas_weight\":\"0\"}}]}]}}",
+      "agent_signature_sha256": "0a7d7b55bd38bfcecc61e9e9bc55fb4dc35c0c1f042d9bfc2db36ddcb78b649b",
+      "tee_signature_sha256": "186cbda33e802ef8bbd0b5cd1c4ff229dd60ff0eee7ba632913ad79a708123c1",
+      "proof_sha256": "a45c6ad9102c104b3d537219451b283dd22a688e694b3bcd5e79e1ca48d20ce5"
+    }
+  ]
+}

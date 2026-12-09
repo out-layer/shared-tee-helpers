@@ -74,3 +74,32 @@ tee-auth = { path = "../tee-auth" }
 ```
 
 Consumers: `coordinator`, `keystore-worker`
+
+## custody-core
+
+`custody-core/` is a second crate in this repository: the bytes that are
+signed for a wallet contract of the two-key ML-DSA-65 standard (Agent On-chain
+custody), and the rules about it that are pure. It does no I/O: no HTTP, no
+RPC, no clock, no randomness (a signature and a seal take their random bytes
+from the caller). The keystore, the coordinator, the CLI and the owner's
+recovery tool build on it, so each byte format has one implementation.
+
+| Module | What it holds |
+|---|---|
+| `message` | the wallet contract's request, its Borsh encoding, its hash and its JSON forms |
+| `moves` | the request for each move a wallet contract makes |
+| `keys` | an ML-DSA-65 key from its seed and the hash of its public key; the TEE's key of a wallet from the owner's master; the agent's key from the owner's signature |
+| `halves` | a half (a public key and its signature) of the agent and of the TEE, held to the key hash on chain; the pair of key hashes; the proof and its one text |
+| `agent_request` | an HTTPS request signed by the agent's key |
+| `admit` | what an account has to show to be served as a wallet contract |
+| `standard` | the signing standard of a build, and the root a master comes from |
+| `statement` | the keystore's signed statement of a TEE key's hash |
+| `seal` | the owner's signature sealed to the agent's one-time key (X-Wing) |
+| `nep413` | whether a signature is the owner's over the agent key's message |
+| `text` | the one spelling of bytes (lowercase hex, padded base64) and of a number (decimal digits) |
+
+`custody-core/vectors/` are the test vectors other implementations check
+against (`proofs.json` is the contract's own file, byte for byte); their
+signatures are deterministic, so a digest names each.
+`tests/against_the_contract.rs` hashes and verifies against the contract's
+code. The model: `docs/ON_CHAIN_CUSTODY.md` in `out-layer/near-offshore`.
