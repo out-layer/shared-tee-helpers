@@ -1,8 +1,9 @@
 [package]
-name = "custody-core"
+name = "outlayer-custody"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+repository = "https://github.com/out-layer/shared-tee-helpers"
 description = "Agent On-chain custody: the bytes that are signed, and the rules that are pure. No I/O."
 
 # The whole list is the claim "no I/O": nothing here opens a socket, reads a
@@ -34,7 +35,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde = ["dep:serde"]
 
 [dev-dependencies]
-custody-core = { path = ".", features = ["serde"] }
+outlayer-custody = { path = ".", features = ["serde"] }
 # The contract these bytes are for: the tests hash and verify against the code
 # that runs on chain.
 defuse-wallet = { git = "https://github.com/out-layer/intents", rev = "d2e004de", features = ["borsh", "digest", "json", "serde"] }

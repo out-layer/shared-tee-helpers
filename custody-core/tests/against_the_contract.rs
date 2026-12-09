@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use custody_core::{
+use outlayer_custody::{
     halves::{proof, sign_half, verify_half, KeyHashPair, Role, DETERMINISTIC},
     keys::{key, public_key},
     message::{Action, Promise, RequestMessage},
@@ -125,7 +125,7 @@ fn the_contract_accepts_the_proof_made_here_and_no_part_of_it() {
     let pair = KeyHashPair::of(&public_key(&agent), &public_key(&tee));
     let theirs_pair: TwoKeyPublicKey = pair.to_string().parse().expect("the contract reads the pair");
     assert_eq!(pair.to_string(), theirs_pair.to_string());
-    assert_eq!(custody_core::halves::PROOF_LEN, PROOF_LEN);
+    assert_eq!(outlayer_custody::halves::PROOF_LEN, PROOF_LEN);
 
     for msg in messages().into_iter().take(50) {
         let theirs = upstream(&msg);

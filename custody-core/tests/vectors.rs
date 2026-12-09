@@ -3,7 +3,7 @@
 //! crate, held in the repository, and compared here on every run. Set
 //! `UPDATE_VECTORS=1` to write them after a deliberate change.
 
-use custody_core::{
+use outlayer_custody::{
     agent_request::{AgentRequest, OPERATION_METHOD, OPERATION_PATH},
     deterministic::{deterministic_account, state_bytes, state_init_bytes},
     halves::{proof, sign_half, KeyHashPair, Role, DETERMINISTIC},
@@ -39,7 +39,7 @@ fn sha256(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn pair_of(agent: &custody_core::keys::Key, tee: &custody_core::keys::Key) -> KeyHashPair {
+fn pair_of(agent: &outlayer_custody::keys::Key, tee: &outlayer_custody::keys::Key) -> KeyHashPair {
     KeyHashPair::of(&public_key(agent), &public_key(tee))
 }
 
@@ -232,7 +232,7 @@ fn keys() {
 fn deterministic() {
     let build = *WalletStandard::TwoKeyMlDsa65.builds().next().unwrap();
     let live_build: [u8; 32] =
-        custody_core::text::hex("4b5158b0d1e911e86575ec7aa3cd07d5df23b5aa5572544aa981b5e154eb6771").unwrap();
+        outlayer_custody::text::hex("4b5158b0d1e911e86575ec7aa3cd07d5df23b5aa5572544aa981b5e154eb6771").unwrap();
     let live_pair = KeyHashPair::parse(
         "d273e6b7915c344c123f9cbfb9df0c9cfe73d7b9f65345d9d424efe9121816af\
          6fcdec602f0f9488d7c871b982b89df49dafe32f1689fad8bac2b3fbc380102e",
@@ -344,7 +344,7 @@ fn statement() {
 #[test]
 fn nep413_agent_key() {
     let (owner, wallet_id) = ("alice.near", "7c9e6679-7425-40de-944b-e07fc1f90ae7");
-    let seed: [u8; 32] = custody_core::text::hex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7").unwrap();
+    let seed: [u8; 32] = outlayer_custody::text::hex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7").unwrap();
     let owner_key = SigningKey::from_bytes(&seed);
     let message = agent_key_message(owner, wallet_id);
     let payload = nep413::signed_bytes(&message, &AGENT_KEY_NONCE, AGENT_KEY_RECIPIENT);
