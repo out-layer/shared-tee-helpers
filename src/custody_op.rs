@@ -21,6 +21,17 @@ use custody_core::moves::Move;
 
 use crate::wallet_policy::{is_intents_contract, is_keystore_dao_contract, Op};
 
+/// The vault contract's methods only its parent may call. A wallet contract
+/// installed on a vault's parent account would call them as the parent, so
+/// none of them is a call a wallet contract makes, whatever the receiver:
+/// which account is a vault is not known here.
+pub const VAULT_PARENT_METHODS: [&str; 4] = [
+    "unilateral_initiate_recovery",
+    "finalize_recovery",
+    "unlocked_add_key",
+    "set_exit_window",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// The wallet contract does not do this kind of operation.
@@ -90,6 +101,9 @@ pub fn move_for(op: &Op, deposit_address: Option<&str>) -> Result<Move, Refusal>
             }
             if method.starts_with("w_execute_") {
                 return Err(Refusal::Call("it executes a request on a wallet contract"));
+            }
+            if VAULT_PARENT_METHODS.contains(&method.as_str()) {
+                return Err(Refusal::Call("it is a method only a vault's parent calls"));
             }
             Move::Call {
                 to: to.clone(),
@@ -226,8 +240,20 @@ mod tests {
             call("dao.outlayer.testnet", "initiate_exit"),
             call("other.near", "w_execute_extension"),
             call("other.near", "w_execute_signed"),
+            call("vault.alice.near", "unilateral_initiate_recovery"),
+            call("vault.alice.near", "finalize_recovery"),
+            call("vault.alice.near", "unlocked_add_key"),
+            call("vault.alice.near", "set_exit_window"),
+            call("anything.near", "finalize_recovery"),
         ] {
             assert!(matches!(move_for(&op, None), Err(Refusal::Call(_))), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn a_vault_method_is_refused_by_its_exact_name_only() {
+        for method in ["get_state", "initiate_recovery", "request_master", "finalize_recovery_x", "Finalize_recovery"] {
+            assert!(move_for(&call("vault.alice.near", method), None).is_ok(), "{method}");
         }
     }
 
