@@ -152,6 +152,60 @@ pub fn is_fenced_intents_call(to: &str, method: &str) -> bool {
     is_intents_contract(to) && !GATE_ONLY_INTENTS_METHODS.contains(&method)
 }
 
+/// Why a call that may pay into OutLayer is refused under a cap on execution deposits.
+pub const EXECUTION_DEPOSIT_CALL_REFUSED: &str =
+    "this wallet's policy caps deposits into OutLayer (rules.execution_deposits), so a contract \
+     call that pays into the OutLayer contract is refused. Top up one of this wallet's own payment \
+     keys with POST /wallet/v1/payment-key/top-up, or create one with POST \
+     /wallet/v1/create-payment-key; both are held to that cap. A deposit to the contract balance \
+     (deposit_balance, for attached_usd) or to another account's key is not made under the cap: \
+     the owner removes rules.execution_deposits from the policy to allow it";
+
+/// The OutLayer contract accounts: where a payment key's balance is kept.
+pub const OUTLAYER_CONTRACTS: &[&str] = &["outlayer.near", "outlayer.testnet"];
+
+/// Whether `account` is the OutLayer contract (compared as [`is_intents_contract`] does).
+pub fn is_outlayer_contract(account: &str) -> bool {
+    let a = account.trim().to_ascii_lowercase();
+    OUTLAYER_CONTRACTS.iter().any(|c| *c == a)
+}
+
+/// Methods that hand value to the account their `receiver_id` names: with
+/// arguments that cannot be read, where the value goes cannot be told.
+const RECEIVER_METHODS: &[&str] =
+    &["ft_transfer_call", "ft_withdraw", "mt_transfer_call", "mt_batch_transfer_call", "mt_withdraw"];
+
+/// Whether an `Op::Call` may move money into the OutLayer contract: a
+/// `top_up_payment_key*` method of the contract itself, or a call whose arguments
+/// name the contract as the receiver — a JSON object's `receiver_id`
+/// (`ft_transfer_call` on any token, `ft_withdraw` / `mt_transfer_call` on the
+/// intents contract), or any top-level string of a JSON array, the positional form
+/// a near-sdk contract reads as the same arguments. A method of
+/// [`RECEIVER_METHODS`] whose arguments are not a JSON object is one too: where
+/// its value goes cannot be read. Refused while the policy sets
+/// `rules.execution_deposits` (see the fence in `evaluate_section`).
+pub fn is_execution_deposit_call(to: &str, method: &str, args_base64: &str) -> bool {
+    use base64::Engine;
+    if is_outlayer_contract(to) && method.starts_with("top_up_payment_key") {
+        return true;
+    }
+    let args = base64::engine::general_purpose::STANDARD
+        .decode(args_base64)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    match args {
+        Some(serde_json::Value::Object(args)) => args
+            .get("receiver_id")
+            .and_then(|r| r.as_str())
+            .is_some_and(is_outlayer_contract),
+        Some(serde_json::Value::Array(items)) => {
+            RECEIVER_METHODS.contains(&method)
+                || items.iter().any(|item| item.as_str().is_some_and(is_outlayer_contract))
+        }
+        _ => RECEIVER_METHODS.contains(&method),
+    }
+}
+
 // ===========================================================================
 // SECURITY — WHAT A TRUSTED ARTIFACT MAY SAY. DO NOT WIDEN.
 // ===========================================================================
@@ -493,6 +547,26 @@ pub enum Op {
         contract_id: String,
         account_id: String,
         amount: String,
+    },
+
+    /// Money the wallet sends to one of its OWN payment keys on the OutLayer contract,
+    /// to pay for execution. Built: the keystore constructs the transaction — the
+    /// method, the stablecoin contract, the swap account and the beneficiary come from
+    /// its own configuration, and it signs only when `contract_id` is the OutLayer
+    /// contract it is configured with. `token` is `native` (NEAR, swapped to the
+    /// stablecoin on chain) or `nep141:<stablecoin>`.
+    ///
+    /// Held to `rules.execution_deposits`, never to `limits`; its type aliases are
+    /// `execution_deposit` and `call`, so a `transaction_types` list naming either
+    /// permits it. `contract_id` is its destination: an address whitelist has to list
+    /// the OutLayer contract for a deposit to pass, and a blacklist naming it refuses one.
+    /// While the policy sets `rules.execution_deposits`, the same money moved through a
+    /// plain `call` is refused ([`is_execution_deposit_call`]).
+    ExecutionDeposit {
+        contract_id: String,
+        token: String,
+        amount: String,
+        nonce: u32,
     },
 
     /// Raw payload signing (e.g. an Ethereum tx). Hash-pinned: the op carries the
@@ -1095,7 +1169,8 @@ pub fn bind_mode(op: &Op) -> BindMode {
         | Op::Delete { .. }
         | Op::Withdraw { .. }
         | Op::IntentsTransfer { .. }
-        | Op::IntentsStorageDeposit { .. } => BindMode::Built,
+        | Op::IntentsStorageDeposit { .. }
+        | Op::ExecutionDeposit { .. } => BindMode::Built,
         Op::Raw { .. } | Op::SignMessage { .. } => BindMode::HashPinned,
         Op::Swap { .. }
         | Op::Confidential { .. }
@@ -1171,6 +1246,9 @@ impl Op {
             // `call` (or the legacy `storage_deposit`) never permitted, so a policy lists it
             // to permit it.
             Op::IntentsStorageDeposit { .. } => &["intents_storage_deposit"],
+            // Its own type, and `call`: a list naming either permits it; a list with
+            // neither refuses it.
+            Op::ExecutionDeposit { .. } => &["execution_deposit", "call"],
             // Cross-chain is the riskiest exit (irreversible, leaves NEAR via a bridge),
             // so it is gated by its OWN type — NOT folded into `withdraw`/`intents_withdraw`.
             // A policy must explicitly list `cross_chain_withdraw` to permit it (default-DENY
@@ -1208,7 +1286,8 @@ impl Op {
             | Op::Confidential { token, .. }
             | Op::CrossChainWithdraw { token, .. }
             | Op::LimitOrder { token, .. }
-            | Op::PaymentCheck { token, .. } => token,
+            | Op::PaymentCheck { token, .. }
+            | Op::ExecutionDeposit { token, .. } => token,
             // The wNEAR that leaves the wallet's intents balance.
             Op::IntentsStorageDeposit { .. } => INTENTS_WNEAR_TOKEN,
             Op::Swap { token_in, .. } => token_in,
@@ -1229,7 +1308,8 @@ impl Op {
             | Op::Confidential { amount, .. }
             | Op::CrossChainWithdraw { amount, .. }
             | Op::LimitOrder { amount, .. }
-            | Op::PaymentCheck { amount, .. } => Some(amount),
+            | Op::PaymentCheck { amount, .. }
+            | Op::ExecutionDeposit { amount, .. } => Some(amount),
             Op::Call { deposit, .. } => Some(deposit),
             Op::Swap { amount_in, .. } => Some(amount_in),
             Op::Delete { .. }
@@ -1258,6 +1338,7 @@ impl Op {
             Op::Call { .. }
             | Op::Delete { .. }
             | Op::IntentsStorageDeposit { .. }
+            | Op::ExecutionDeposit { .. }
             | Op::Swap { .. }
             | Op::Confidential { .. }
             | Op::CrossChainWithdraw { .. }
@@ -1307,6 +1388,7 @@ impl Op {
             Op::Call { to, .. } => Some(to),
             // Where the NEAR goes, as `/storage-deposit`'s `Op::Call.to`.
             Op::IntentsStorageDeposit { contract_id, .. } => Some(contract_id),
+            Op::ExecutionDeposit { contract_id, .. } => Some(contract_id),
             Op::Delete { beneficiary, .. } => Some(beneficiary),
             Op::Confidential { to, .. } => to.as_deref(),
             // PaymentCheck carries NO destination on purpose — the ephemeral escrow would
@@ -1348,6 +1430,7 @@ impl Op {
                 | Op::CrossChainWithdraw { .. }
                 | Op::LimitOrder { .. }
                 | Op::PaymentCheck { .. }
+                | Op::ExecutionDeposit { .. }
         )
     }
 }
@@ -1395,6 +1478,31 @@ pub struct Rules {
     /// Addresses a payment to which is outside the general caps ([`RecipientRule`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipients: Option<Vec<RecipientRule>>,
+    /// Caps on [`Op::ExecutionDeposit`], apart from `limits`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_deposits: Option<ExecutionDepositLimits>,
+}
+
+/// What the wallet may send to its own payment keys: per token, in the token's
+/// smallest unit, `*` for any token not named. Absent, or a token not named and no
+/// `*`: no cap. Counted under [`execution_deposit_usage_key`], so `limits` never
+/// sees a deposit and these caps see nothing else.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecutionDepositLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_transaction: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hourly: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly: Option<BTreeMap<String, String>>,
+}
+
+/// The key an execution deposit of `token` is counted under in the spend
+/// windows: apart from every key `limits` reads.
+pub fn execution_deposit_usage_key(token: &str) -> String {
+    format!("execution_deposit:{token}")
 }
 
 /// An address a payment to which is outside the general caps.
@@ -2060,10 +2168,10 @@ fn evaluate_section(
     // capping it at 0.2 NEAR. Nothing on the write path rejects it either:
     // [`policy_is_storable`] does not read a limit string.
     //
-    // Checked over the WHOLE limits block rather than at each lookup, so an
-    // entry for a token this call does not touch is still caught — the owner
-    // hears about the typo before it matters, not on the first call that
-    // happens to hit that token.
+    // Checked over the WHOLE `limits` and `execution_deposits` blocks rather than
+    // at each lookup, so an entry for a token or a kind this call does not touch
+    // is still caught — the owner hears about the typo before it matters, not on
+    // the first call that happens to hit it.
     //
     // SCOPED to ops that carry an amount, the way the address-rule check below
     // is scoped to ops that carry a destination: a rule refuses the operations
@@ -2198,6 +2306,9 @@ fn evaluate_section(
         // Outside the general caps: nothing of 6 and 7 applies.
     } else if let Some(limits) = rules.and_then(|r| r.limits.as_ref()) {
         let token = op.token();
+        // An execution deposit is held to `rules.execution_deposits` (7a), not to
+        // the token caps here; the hourly count below still counts it.
+        let token_caps = !matches!(op, Op::ExecutionDeposit { .. });
 
         // 6a. A deletion carries no amount and hands the whole NEAR balance to its
         //     beneficiary, so no cap on NEAR can be applied to it: under one, it is refused.
@@ -2217,7 +2328,7 @@ fn evaluate_section(
         }
 
         // 6. per_transaction cap (STATELESS).
-        if let (Some(amt), Some(per_tx)) = (amount, limits.per_transaction.as_ref()) {
+        if let (true, Some(amt), Some(per_tx)) = (token_caps, amount, limits.per_transaction.as_ref()) {
             if let Some(limit) = lookup_limit(per_tx, token) {
                 if amt > limit {
                     return deny(format!(
@@ -2230,7 +2341,7 @@ fn evaluate_section(
 
         // 7. velocity caps (STATEFUL — only when usage is supplied).
         if let Some(usage) = usage {
-            if let Some(amt) = amount {
+            if let (true, Some(amt)) = (token_caps, amount) {
                 for (window, key, configured, current) in [
                     ("Daily", "daily", limits.daily.as_ref(), &usage.daily),
                     ("Hourly", "hourly", limits.hourly.as_ref(), &usage.hourly),
@@ -2308,10 +2419,33 @@ fn evaluate_section(
         }
     }
 
+    // 7a. An execution deposit against its own caps and its own counters.
+    if let (Op::ExecutionDeposit { token, .. }, Some(caps), Some(amt)) =
+        (op, rules.and_then(|r| r.execution_deposits.as_ref()), amount)
+    {
+        if let Some(decision) = execution_deposit_caps(caps, token, amt, usage) {
+            return decision;
+        }
+    }
+
     // 8. time restrictions (STATELESS — uses `now_unix`).
     if let Some(tr) = rules.and_then(|r| r.time_restrictions.as_ref()) {
         if let Some(decision) = check_time_restrictions(tr, now_unix) {
             return decision;
+        }
+    }
+
+    // 8a. Under a cap on execution deposits, a call that may pay into OutLayer is
+    //     refused, a direct `ft_withdraw` from intents included: the cap is kept by
+    //     the one route it counts. An `execute_intents` carries its own withdrawals
+    //     and is not read here: an open `intents_call` hands over the intents
+    //     balance whatever this cap says. Without the cap such a call is judged
+    //     like any other.
+    if let (Some(_), Op::Call { to, method, args_base64, .. }) =
+        (rules.and_then(|r| r.execution_deposits.as_ref()), op)
+    {
+        if is_execution_deposit_call(to, method, args_base64) {
+            return deny(EXECUTION_DEPOSIT_CALL_REFUSED.to_string());
         }
     }
 
@@ -2767,12 +2901,17 @@ fn door_token_note(op: &Op) -> &'static str {
 /// `None`, and the cap that was meant to be the wallet's tightest became no cap
 /// at all.
 fn unreadable_limit(rules: Option<&Rules>) -> Option<Decision> {
-    let limits = rules.and_then(|r| r.limits.as_ref())?;
+    let limits = rules.and_then(|r| r.limits.as_ref());
+    let deposits = rules.and_then(|r| r.execution_deposits.as_ref());
     for (window, map) in [
-        ("per_transaction", limits.per_transaction.as_ref()),
-        ("daily", limits.daily.as_ref()),
-        ("hourly", limits.hourly.as_ref()),
-        ("monthly", limits.monthly.as_ref()),
+        ("per_transaction", limits.and_then(|l| l.per_transaction.as_ref())),
+        ("daily", limits.and_then(|l| l.daily.as_ref())),
+        ("hourly", limits.and_then(|l| l.hourly.as_ref())),
+        ("monthly", limits.and_then(|l| l.monthly.as_ref())),
+        ("execution_deposits.per_transaction", deposits.and_then(|d| d.per_transaction.as_ref())),
+        ("execution_deposits.daily", deposits.and_then(|d| d.daily.as_ref())),
+        ("execution_deposits.hourly", deposits.and_then(|d| d.hourly.as_ref())),
+        ("execution_deposits.monthly", deposits.and_then(|d| d.monthly.as_ref())),
     ] {
         let Some(map) = map else { continue };
         for (token, raw) in map {
@@ -2836,6 +2975,43 @@ fn lookup_limit(map: &BTreeMap<String, String>, token: &str) -> Option<u128> {
     map.get(token)
         .or_else(|| map.get("*"))
         .and_then(|s| s.parse::<u128>().ok())
+}
+
+/// `rules.execution_deposits` for a deposit of `amt` of `token`: the cap per
+/// transaction, then each window against what was deposited in it
+/// ([`execution_deposit_usage_key`]) — the windows only when usage is supplied.
+fn execution_deposit_caps(
+    caps: &ExecutionDepositLimits,
+    token: &str,
+    amt: u128,
+    usage: Option<&Usage>,
+) -> Option<Decision> {
+    if let Some(limit) = caps.per_transaction.as_ref().and_then(|m| lookup_limit(m, token)) {
+        if amt > limit {
+            return Some(deny(format!(
+                "Execution deposit limit per transaction exceeded for {token}: {amt} > {limit}"
+            )));
+        }
+    }
+    let usage = usage?;
+    let key = execution_deposit_usage_key(token);
+    for (window, name, configured, current) in [
+        ("Daily", "daily", caps.daily.as_ref(), &usage.daily),
+        ("Hourly", "hourly", caps.hourly.as_ref(), &usage.hourly),
+        ("Monthly", "monthly", caps.monthly.as_ref(), &usage.monthly),
+    ] {
+        let Some(limit) = configured.and_then(|m| lookup_limit(m, token)) else { continue };
+        if let Some(d) = counter_unreadable(usage, name, &key) {
+            return Some(d);
+        }
+        let spent = current.get(&key).copied().unwrap_or(0);
+        if spent.saturating_add(amt) > limit {
+            return Some(deny(format!(
+                "{window} execution deposit limit exceeded for {token}: {spent} + {amt} > {limit}"
+            )));
+        }
+    }
+    None
 }
 
 fn check_time_restrictions(tr: &TimeRestrictions, now_unix: u64) -> Option<Decision> {
@@ -5999,6 +6175,252 @@ mod tests {
         assert_eq!(evaluate(&other_token, &delete, Some(&Usage::default()), 0), Decision::Allow);
         let no_limits = policy_from(json!({ "rules": {} }));
         assert_eq!(evaluate(&no_limits, &delete, Some(&Usage::default()), 0), Decision::Allow);
+    }
+
+    const USDC: &str = "nep141:usdc.near";
+
+    fn deposit(token: &str, amount: &str) -> Op {
+        Op::ExecutionDeposit { contract_id: "outlayer.near".into(), token: token.into(), amount: amount.into(), nonce: 3 }
+    }
+
+    fn call_with(to: &str, method: &str, args: serde_json::Value) -> Op {
+        use base64::Engine;
+        Op::Call {
+            to: to.into(),
+            method: method.into(),
+            args_base64: base64::engine::general_purpose::STANDARD.encode(args.to_string()),
+            gas: "1".into(),
+            deposit: "1".into(),
+        }
+    }
+
+
+    /// The kind answers to `execution_deposit` and to `call`: a kinds list naming either
+    /// permits it.
+    #[test]
+    fn an_execution_deposit_is_permitted_where_call_is() {
+        let op = deposit(USDC, "5");
+        for (types, allowed) in [
+            (None, true),
+            (Some(json!(["call"])), true),
+            (Some(json!(["execution_deposit"])), true),
+            (Some(json!(["transfer", "withdraw"])), false),
+        ] {
+            let mut rules = json!({});
+            if let Some(t) = types.clone() {
+                rules["transaction_types"] = t;
+            }
+            let policy = policy_from(json!({ "rules": rules }));
+            assert_eq!(evaluate(&policy, &op, None, 0) == Decision::Allow, allowed, "{types:?}");
+        }
+        assert_eq!(evaluate(&Policy::default(), &op, Some(&Usage::default()), 0), Decision::Allow);
+        assert_eq!(op.destination(), Some("outlayer.near"));
+        assert!(!op.runs_inside_auto_window());
+    }
+
+    /// A deposit goes to the OutLayer contract, and the address list judges it there: a
+    /// whitelist without that contract refuses it (asking is not offered: a deposit is
+    /// not a payment to a person), a blacklist naming it refuses it.
+    #[test]
+    fn an_execution_deposit_is_held_to_the_address_list() {
+        let op = deposit(USDC, "5");
+        for (addresses, allowed) in [
+            (json!({ "mode": "whitelist", "list": ["bob.near"] }), false),
+            (json!({ "mode": "whitelist", "list": ["bob.near"], "unlisted": "ask" }), false),
+            (json!({ "mode": "whitelist", "list": ["outlayer.near"] }), true),
+            (json!({ "mode": "blacklist", "list": ["outlayer.near"] }), false),
+            (json!({ "mode": "blacklist", "list": ["bob.near"] }), true),
+        ] {
+            let policy = policy_from(json!({ "rules": { "addresses": addresses.clone() } }));
+            let decision = evaluate(&policy, &op, Some(&Usage::default()), 0);
+            assert_eq!(decision == Decision::Allow, allowed, "{addresses} → {decision:?}");
+        }
+    }
+
+    /// `limits` neither bound a deposit nor see it; `rules.execution_deposits` does, per
+    /// transaction and per window, against counters of its own.
+    #[test]
+    fn an_execution_deposit_is_held_to_its_own_caps_only() {
+        let tight_limits = policy_from(json!({ "rules": { "limits": {
+            "per_transaction": { "*": "1" }, "daily": { "*": "1" }
+        } } }));
+        let full = Usage::from_current_usage(&json!({
+            "daily": { USDC: "1000", "native": "1000" }, "hourly": {}, "monthly": {}, "hourly_tx_count": 0
+        }));
+        assert_eq!(evaluate(&tight_limits, &deposit(USDC, "500"), Some(&full), 0), Decision::Allow);
+        assert_eq!(evaluate(&tight_limits, &deposit("native", "500"), Some(&full), 0), Decision::Allow);
+
+        let caps = policy_from(json!({ "rules": { "execution_deposits": {
+            "per_transaction": { USDC: "100" }, "daily": { USDC: "150" }, "monthly": { "*": "1000" }
+        } } }));
+        let none = Usage::default();
+        assert!(matches!(evaluate(&caps, &deposit(USDC, "101"), None, 0), Decision::Deny { .. }));
+        assert_eq!(evaluate(&caps, &deposit(USDC, "100"), Some(&none), 0), Decision::Allow);
+        let key = execution_deposit_usage_key(USDC);
+        let spent = Usage::from_current_usage(&json!({
+            "daily": { key.as_str(): "100" }, "hourly": {}, "monthly": {}, "hourly_tx_count": 0
+        }));
+        assert!(matches!(evaluate(&caps, &deposit(USDC, "51"), Some(&spent), 0), Decision::Deny { ref reason } if reason.starts_with("Daily execution deposit")));
+        assert_eq!(evaluate(&caps, &deposit(USDC, "50"), Some(&spent), 0), Decision::Allow);
+        // Ordinary spend in the same token is not a deposit.
+        assert_eq!(evaluate(&caps, &deposit(USDC, "100"), Some(&full), 0), Decision::Allow);
+        // `*` covers a token not named.
+        assert!(matches!(evaluate(&caps, &deposit("native", "1001"), Some(&none), 0), Decision::Deny { .. }));
+        // And a deposit is never counted against `limits`: the caps block alone decides.
+        let transfer = Op::Transfer { to: "bob.near".into(), amount: "5".into() };
+        assert_eq!(evaluate(&caps, &transfer, Some(&spent), 0), Decision::Allow);
+    }
+
+    /// The hourly count counts a deposit, with or without a `limits` block.
+    #[test]
+    fn an_execution_deposit_counts_against_the_hourly_rate() {
+        let busy = Usage::from_current_usage(&json!({
+            "daily": {}, "hourly": {}, "monthly": {}, "hourly_tx_count": 3
+        }));
+        for rules in [
+            json!({ "rate_limit": { "max_per_hour": 3 } }),
+            json!({ "rate_limit": { "max_per_hour": 3 }, "limits": { "daily": { "native": "1" } } }),
+        ] {
+            let policy = policy_from(json!({ "rules": rules.clone() }));
+            assert!(matches!(evaluate(&policy, &deposit(USDC, "1"), Some(&busy), 0), Decision::Deny { ref reason } if reason.starts_with("Rate limit")), "{rules}");
+        }
+    }
+
+    /// A cap the engine cannot read refuses, as an unreadable `limits` entry does.
+    #[test]
+    fn an_unreadable_execution_deposit_cap_refuses() {
+        let policy = policy_from(json!({ "rules": { "execution_deposits": { "daily": { USDC: "1.5" } } } }));
+        assert!(matches!(evaluate(&policy, &deposit(USDC, "1"), None, 0), Decision::Deny { ref reason } if reason.contains("execution_deposits.daily")));
+    }
+
+    /// A deposit goes before the approvers like any payment, and `excluded_types` naming
+    /// `call` (one of its aliases) exempts it.
+    #[test]
+    fn an_execution_deposit_triggers_the_generic_approval() {
+        let op = deposit(USDC, "5");
+        let approval = policy_from(json!({ "approval": { "threshold": { "required": 2 } } }));
+        assert_eq!(evaluate(&approval, &op, None, 0), Decision::RequiresApproval { threshold: 2 });
+        let excluded = policy_from(json!({
+            "approval": { "threshold": { "required": 2 }, "excluded_types": ["call"] }
+        }));
+        assert_eq!(evaluate(&excluded, &op, None, 0), Decision::Allow);
+    }
+
+    /// `allowed_tokens` reads the token the deposit moves.
+    #[test]
+    fn an_execution_deposit_is_held_to_allowed_tokens_by_its_token() {
+        let native_only = policy_from(json!({ "rules": { "allowed_tokens": ["native"] } }));
+        assert!(matches!(evaluate(&native_only, &deposit(USDC, "1"), None, 0), Decision::Deny { .. }));
+        assert_eq!(evaluate(&native_only, &deposit("native", "1"), None, 0), Decision::Allow);
+    }
+
+    /// The calls that may pay into OutLayer, in every form the fence knows.
+    fn calls_into_outlayer() -> Vec<Op> {
+        use base64::Engine;
+        let msg = json!({ "action": "top_up_payment_key", "nonce": 1, "owner": "eve.near" }).to_string();
+        let positional = |method: &str, args: serde_json::Value| Op::Call {
+            to: "usdc.near".into(),
+            method: method.into(),
+            args_base64: base64::engine::general_purpose::STANDARD.encode(args.to_string()),
+            gas: "1".into(),
+            deposit: "1".into(),
+        };
+        vec![
+            call_with("outlayer.near", "top_up_payment_key_with_near", json!({ "nonce": 1, "swap_contract_id": "eve.near" })),
+            call_with("outlayer.testnet", "top_up_payment_key_with_token", json!({})),
+            call_with("usdc.near", "ft_transfer_call", json!({ "receiver_id": "outlayer.near", "amount": "5", "msg": msg })),
+            call_with("usdc.near", "ft_transfer_call", json!({ "receiver_id": "outlayer.near", "amount": "5",
+                "msg": json!({ "action": "deposit_balance" }).to_string() })),
+            call_with("other-token.near", "ft_transfer_call", json!({ "receiver_id": "OUTLAYER.NEAR ", "amount": "5", "msg": "" })),
+            call_with("intents.near", "ft_withdraw", json!({ "token": "usdc.near", "receiver_id": "outlayer.near", "amount": "5", "msg": msg })),
+            call_with("intents.near", "mt_transfer_call", json!({ "receiver_id": "outlayer.near", "token_id": "x", "amount": "5", "msg": "" })),
+            // Positional arguments, which a near-sdk contract reads as the same call.
+            positional("ft_transfer_call", json!(["outlayer.near", "5", null, msg])),
+            positional("ft_transfer_call", json!(["bob.near", "5", null, ""])),
+            positional("some_method", json!(["outlayer.near", "5"])),
+            // Arguments that cannot be read, on a method that pays its receiver.
+            Op::Call { to: "usdc.near".into(), method: "ft_transfer_call".into(), args_base64: "!!".into(), gas: "1".into(), deposit: "1".into() },
+        ]
+    }
+
+    fn refused_as_a_deposit(d: &Decision) -> bool {
+        matches!(d, Decision::Deny { reason } if reason == EXECUTION_DEPOSIT_CALL_REFUSED)
+    }
+
+    /// Under a cap on execution deposits, a call that may pay into OutLayer is refused,
+    /// `intents_call` included, and the refusal names the route and what the owner changes.
+    #[test]
+    fn under_a_deposit_cap_a_call_into_outlayer_is_refused() {
+        let capped = policy_from(json!({ "rules": { "execution_deposits": { "daily": { "*": "100" } } } }));
+        let capped_open_intents = policy_from(json!({
+            "rules": { "execution_deposits": { "per_transaction": { "native": "1" } } },
+            "capabilities": { "intents_call": { "allowed": true } } }));
+        for op in calls_into_outlayer() {
+            for policy in [&capped, &capped_open_intents] {
+                assert!(refused_as_a_deposit(&evaluate(policy, &op, None, 0)), "{op:?}");
+            }
+        }
+        assert!(EXECUTION_DEPOSIT_CALL_REFUSED.contains("/wallet/v1/payment-key/top-up"));
+        assert!(EXECUTION_DEPOSIT_CALL_REFUSED.contains("removes rules.execution_deposits"));
+
+        let untouched = [
+            call_with("usdc.near", "ft_transfer_call", json!({ "receiver_id": "bob.near", "amount": "5", "msg": "" })),
+            call_with("usdc.near", "ft_transfer", json!({ "receiver_id": "bob.near", "amount": "5" })),
+            call_with("outlayer.near", "store_secrets", json!({ "profile": "1" })),
+            call_with("outlayer.near", "request_execution", json!({ "source": {} })),
+            call_with("usdc.near", "storage_deposit", json!({ "account_id": "a.near", "registration_only": true })),
+        ];
+        for op in &untouched {
+            assert_eq!(evaluate(&capped, op, None, 0), Decision::Allow, "{op:?}");
+        }
+    }
+
+    /// Without a cap on execution deposits a call into OutLayer is judged as it always
+    /// was: no policy, a policy of limits, an open `intents_call` — the same answers as
+    /// before the kind existed, `deposit_balance` for `attached_usd` included.
+    #[test]
+    fn without_a_deposit_cap_a_call_into_outlayer_is_judged_as_before() {
+        let limits_only = policy_from(json!({ "rules": { "limits": { "daily": { "native": "1000" } } } }));
+        let open_intents = policy_from(json!({ "capabilities": { "intents_call": { "allowed": true } } }));
+        let no_calls = policy_from(json!({ "rules": { "transaction_types": ["transfer"] } }));
+        for op in calls_into_outlayer() {
+            let to_intents = matches!(&op, Op::Call { to, .. } if is_intents_contract(to));
+            for (name, policy) in [("no policy", &Policy::default()), ("limits only", &limits_only), ("intents_call open", &open_intents)] {
+                let d = evaluate(policy, &op, None, 0);
+                assert!(!refused_as_a_deposit(&d), "{name}: {op:?}");
+                if to_intents && name != "intents_call open" {
+                    assert!(matches!(d, Decision::Deny { ref reason } if reason.contains("intents")), "{name}: {op:?} {d:?}");
+                } else {
+                    assert_eq!(d, Decision::Allow, "{name}: {op:?}");
+                }
+            }
+            assert!(matches!(evaluate(&no_calls, &op, None, 0), Decision::Deny { ref reason } if reason.starts_with("Transaction type 'call'")));
+        }
+    }
+
+    /// The extension door states what it can and refuses the rest: a deposit into OutLayer
+    /// nested in `w_execute_extension` — by `ft_transfer_call` or by the contract's own
+    /// top-up method — is refused there, under the default policy too.
+    #[test]
+    fn a_deposit_into_outlayer_through_the_extension_door_is_refused() {
+        use base64::Engine;
+        let b64 = |v: serde_json::Value| base64::engine::general_purpose::STANDARD.encode(v.to_string());
+        let ft = b64(json!({ "receiver_id": "outlayer.near", "amount": "5",
+            "msg": json!({ "action": "top_up_payment_key", "nonce": 1 }).to_string() }));
+        let near = b64(json!({ "nonce": 1, "swap_contract_id": "eve.near" }));
+        for (receiver, method, args) in [("usdc.near", "ft_transfer_call", ft), ("outlayer.near", "top_up_payment_key_with_near", near)] {
+            let op = door_op(&format!(
+                r#"{{"request":{{"external":[{{
+                    "receiver_id":"{receiver}",
+                    "actions":[{{"action":"function_call","payload":{{
+                        "function_name":"{method}","args":"{args}","deposit":"1"}}}}]}}]}}}}"#
+            ));
+            assert!(
+                matches!(evaluate(&Policy::default(), &op, None, 0), Decision::Deny { ref reason } if reason.contains("cannot")),
+                "{method}: {:?}",
+                evaluate(&Policy::default(), &op, None, 0)
+            );
+        }
     }
 
     /// A withdrawal spends the intents balance, where NEAR is wNEAR: one delivered as native

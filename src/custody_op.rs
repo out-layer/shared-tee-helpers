@@ -128,6 +128,7 @@ pub fn move_for(op: &Op, deposit_address: Option<&str>) -> Result<Move, Refusal>
 
         Op::Delete { .. } => return Err(Refusal::Kind("delete")),
         Op::IntentsStorageDeposit { .. } => return Err(Refusal::Kind("intents_storage_deposit")),
+        Op::ExecutionDeposit { .. } => return Err(Refusal::Kind("execution_deposit")),
         Op::Raw { .. } => return Err(Refusal::Kind("raw")),
         Op::SignMessage { .. } => return Err(Refusal::Kind("sign_message")),
         Op::Confidential { .. } => return Err(Refusal::Kind("confidential")),
@@ -215,6 +216,7 @@ mod tests {
                 "limit_order",
             ),
             (Op::PaymentCheck { amount: s("1"), token: s(USDT) }, "payment_check"),
+            (Op::ExecutionDeposit { contract_id: s("outlayer.near"), token: s(USDT), amount: s("1"), nonce: 1 }, "execution_deposit"),
             (Op::Auth { purpose: s("bearer"), seed: s("x"), vault_id: None, key_hash: None }, "auth"),
             (
                 Op::PolicyUpdate { wallet_pubkey: s("ed25519:x"), policy_hash: s("00"), version: 1, locked: true, unfreeze: false, replaces_updated_at: s("0"), caller: s("alice.near") },
