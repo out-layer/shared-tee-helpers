@@ -1201,8 +1201,10 @@ impl Op {
     pub fn token(&self) -> &str {
         match self {
             Op::Transfer { .. } | Op::Call { .. } | Op::Delete { .. } => "native",
-            Op::Withdraw { token, .. }
-            | Op::IntentsTransfer { token, .. }
+            // A withdrawal leaves the intents balance, where NEAR is wNEAR: delivered as
+            // native NEAR or not, it spends `nep141:wrap.near`.
+            Op::Withdraw { token, .. } => as_intents_token(token),
+            Op::IntentsTransfer { token, .. }
             | Op::Confidential { token, .. }
             | Op::CrossChainWithdraw { token, .. }
             | Op::LimitOrder { token, .. }
@@ -2196,6 +2198,23 @@ fn evaluate_section(
         // Outside the general caps: nothing of 6 and 7 applies.
     } else if let Some(limits) = rules.and_then(|r| r.limits.as_ref()) {
         let token = op.token();
+
+        // 6a. A deletion carries no amount and hands the whole NEAR balance to its
+        //     beneficiary, so no cap on NEAR can be applied to it: under one, it is refused.
+        if matches!(op, Op::Delete { .. }) {
+            let capped = [&limits.per_transaction, &limits.hourly, &limits.daily, &limits.monthly]
+                .into_iter()
+                .flatten()
+                .any(|map| lookup_limit(map, "native").is_some());
+            if capped {
+                return deny(
+                    "delete is refused while the policy limits NEAR: a deletion hands the whole \
+                     balance to its beneficiary, which no limit can measure. Remove the NEAR \
+                     limits to delete the account"
+                        .to_string(),
+                );
+            }
+        }
 
         // 6. per_transaction cap (STATELESS).
         if let (Some(amt), Some(per_tx)) = (amount, limits.per_transaction.as_ref()) {
@@ -5953,6 +5972,52 @@ mod tests {
         let no_amount = Op::Delete { beneficiary: "dest.near".into() };
         assert!(matches!(evaluate(&by_rate, &no_amount, Some(&at(10)), 0), Decision::Deny { .. }));
         assert!(matches!(evaluate(&by_limits, &no_amount, Some(&at(10)), 0), Decision::Deny { .. }));
+    }
+
+    /// A deletion hands the whole balance over and carries no amount, so any cap on NEAR
+    /// refuses it; caps on other tokens do not.
+    #[test]
+    fn delete_is_refused_under_any_cap_on_near() {
+        let delete = Op::Delete { beneficiary: "eve.near".into() };
+        for limits in [
+            json!({ "per_transaction": { "native": "1000000000000000000000000" } }),
+            json!({ "hourly": { "native": "1" } }),
+            json!({ "daily": { "native": "1" } }),
+            json!({ "monthly": { "native": "1" } }),
+            json!({ "per_transaction": { "*": "1" } }),
+        ] {
+            let policy = policy_from(json!({ "rules": { "limits": limits.clone() } }));
+            for usage in [None, Some(&Usage::default())] {
+                assert!(
+                    matches!(evaluate(&policy, &delete, usage, 0), Decision::Deny { ref reason } if reason.starts_with("delete is refused")),
+                    "{limits}: {:?}",
+                    evaluate(&policy, &delete, usage, 0)
+                );
+            }
+        }
+        let other_token = policy_from(json!({ "rules": { "limits": { "daily": { "nep141:usdc.near": "1" } } } }));
+        assert_eq!(evaluate(&other_token, &delete, Some(&Usage::default()), 0), Decision::Allow);
+        let no_limits = policy_from(json!({ "rules": {} }));
+        assert_eq!(evaluate(&no_limits, &delete, Some(&Usage::default()), 0), Decision::Allow);
+    }
+
+    /// A withdrawal spends the intents balance, where NEAR is wNEAR: one delivered as native
+    /// NEAR is held to the `nep141:wrap.near` limits, not to `native`.
+    #[test]
+    fn a_native_delivered_withdrawal_is_limited_as_wnear() {
+        let withdraw = |token: &str, amount: &str| Op::Withdraw { to: "bob.near".into(), amount: amount.into(), token: token.into() };
+        let wnear = policy_from(json!({ "rules": { "limits": { "per_transaction": { "nep141:wrap.near": "10" } } } }));
+        for token in ["native", "near", "", "nep141:wrap.near"] {
+            assert!(matches!(evaluate(&wnear, &withdraw(token, "11"), None, 0), Decision::Deny { .. }), "{token:?}");
+            assert_eq!(evaluate(&wnear, &withdraw(token, "10"), None, 0), Decision::Allow, "{token:?}");
+            assert_eq!(withdraw(token, "1").token(), INTENTS_WNEAR_TOKEN, "{token:?}");
+        }
+        let native_only = policy_from(json!({ "rules": { "limits": { "per_transaction": { "native": "10" } } } }));
+        assert_eq!(
+            evaluate(&native_only, &withdraw("native", "11"), None, 0),
+            Decision::Allow,
+            "NEAR on the account is a separate entry"
+        );
     }
 
     /// `excluded_types` skips the multisig trigger and NOTHING else.
