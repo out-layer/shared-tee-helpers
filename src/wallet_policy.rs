@@ -6423,6 +6423,33 @@ mod tests {
         }
     }
 
+    /// A vault's parent-only methods, asked for inside a `w_execute_extension` on the
+    /// account the wallet is bound to, are calls whose effects no rule can state: refused
+    /// under the default policy and under one that allows every kind and address.
+    #[test]
+    fn a_vault_parent_method_through_the_extension_door_is_refused() {
+        use base64::Engine;
+        let args = base64::engine::general_purpose::STANDARD.encode(json!({ "public_key": "ed25519:11111111111111111111111111111111" }).to_string());
+        let open = policy_from(json!({ "rules": { "addresses": { "mode": "blacklist", "list": [] }, "allowed_tokens": ["*"] } }));
+        for method in crate::custody_op::VAULT_PARENT_METHODS {
+            for deposit in ["0", "1"] {
+                let op = door_op(&format!(
+                    r#"{{"request":{{"external":[{{
+                        "receiver_id":"vault.alice.near",
+                        "actions":[{{"action":"function_call","payload":{{
+                            "function_name":"{method}","args":"{args}","deposit":"{deposit}"}}}}]}}]}}}}"#
+                ));
+                for policy in [Policy::default(), open.clone()] {
+                    let decision = evaluate(&policy, &op, None, 0);
+                    assert!(
+                        matches!(decision, Decision::Deny { ref reason } if reason.contains("cannot state the effects")),
+                        "{method} deposit {deposit}: {decision:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A withdrawal spends the intents balance, where NEAR is wNEAR: one delivered as native
     /// NEAR is held to the `nep141:wrap.near` limits, not to `native`.
     #[test]
