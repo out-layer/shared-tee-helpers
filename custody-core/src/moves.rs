@@ -3,6 +3,22 @@
 //! [`build`] is the only way a [`RequestMessage`] comes to exist in the
 //! product: from a [`Move`], never from bytes a caller sent. A move is one
 //! promise from the wallet contract to another account.
+//!
+//! What [`build`] returns is a [`Built`], and nothing else makes one. The
+//! TEE's half is signed over a [`Built`] only
+//! ([`sign_tee_half`](crate::halves::sign_tee_half)), so the message under
+//! the TEE's signature is one [`build`] made.
+//!
+//! What [`build`] guarantees of a [`Built`]: it is one promise to another
+//! account, never to the wallet contract itself; its account ids, and the
+//! method and gas of a call, are within their rules; a transfer is of an
+//! amount that is not zero. A call's deposit is not checked. The chain, the
+//! nonce and the time are the caller's ([`Context`]) and are not checked
+//! either.
+//!
+//! A [`Built`] is not, by its type, the operation a policy judged: [`build`]
+//! takes any [`Move`]. Which operation a caller builds from, and that it is
+//! the one a policy judged, is the caller's.
 
 use std::fmt;
 
@@ -35,11 +51,36 @@ pub enum Move {
     IntentsWithdraw { token: String, to: String, amount: u128 },
 }
 
+/// The chain a request is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chain {
+    Mainnet,
+    Testnet,
+}
+
+impl Chain {
+    /// The chain id the wallet contract compares with its own.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Testnet => "testnet",
+        }
+    }
+
+    /// `mainnet` or `testnet`, and no other text.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "mainnet" => Some(Self::Mainnet),
+            "testnet" => Some(Self::Testnet),
+            _ => None,
+        }
+    }
+}
+
 /// Where and when a request is built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
-    /// `mainnet` or `testnet`.
-    pub chain_id: String,
+    pub chain: Chain,
     /// The admitted wallet contract.
     pub wallet_contract: String,
     /// The Intents contract of the chain.
@@ -105,8 +146,30 @@ fn amount(amount: u128) -> Result<u128, Refusal> {
     (amount != 0).then_some(amount).ok_or(Refusal::ZeroAmount)
 }
 
+/// A request [`build`] made. There is no other way to have one: the field is
+/// private and the type is not deserialized.
+///
+/// It holds what [`build`] checks: one promise to another account, never to
+/// the wallet contract itself; account ids, and a call's method and gas,
+/// within their rules; a transfer of an amount that is not zero. It does not
+/// hold a bound on a call's deposit, nor anything about the chain, the nonce
+/// or the time, which are the caller's [`Context`]. Whether the move is the
+/// one a policy allowed is for the caller of [`build`] to see to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Built(RequestMessage);
+
+impl Built {
+    pub fn message(&self) -> &RequestMessage {
+        &self.0
+    }
+
+    pub fn into_message(self) -> RequestMessage {
+        self.0
+    }
+}
+
 /// The request for `mv` from the wallet contract of `ctx`.
-pub fn build(mv: &Move, ctx: &Context) -> Result<RequestMessage, Refusal> {
+pub fn build(mv: &Move, ctx: &Context) -> Result<Built, Refusal> {
     let intents = || account_id(&ctx.intents_contract);
     let (receiver_id, action) = match mv {
         Move::NearTransfer { to, amount: yocto } => {
@@ -168,13 +231,13 @@ pub fn build(mv: &Move, ctx: &Context) -> Result<RequestMessage, Refusal> {
     if receiver_id == signer_id {
         return Err(Refusal::ToItself);
     }
-    Ok(RequestMessage {
-        chain_id: ctx.chain_id.clone(),
+    Ok(Built(RequestMessage {
+        chain_id: ctx.chain.as_str().to_string(),
         signer_id,
         nonce: ctx.nonce,
         created_at_ns: ctx.created_at_ns,
         promise: Promise { receiver_id, action },
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -183,7 +246,7 @@ mod tests {
 
     fn ctx() -> Context {
         Context {
-            chain_id: "mainnet".to_string(),
+            chain: Chain::Mainnet,
             wallet_contract: "trader.alice.near".to_string(),
             intents_contract: "intents.near".to_string(),
             nonce: 41,
@@ -200,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_near_transfer() {
-        let msg = build(&Move::NearTransfer { to: "bob.near".to_string(), amount: 5 }, &ctx()).unwrap();
+        let msg = build(&Move::NearTransfer { to: "bob.near".to_string(), amount: 5 }, &ctx()).unwrap().into_message();
         assert_eq!(
             msg,
             RequestMessage {
@@ -225,7 +288,7 @@ mod tests {
             gas: 30 * TGAS,
             deposit: 7,
         };
-        let msg = build(&mv, &ctx()).unwrap();
+        let msg = build(&mv, &ctx()).unwrap().into_message();
         assert_eq!(msg.promise.receiver_id, "app.near");
         assert_eq!(
             msg.promise.action,
@@ -245,7 +308,7 @@ mod tests {
             token_id: "nep141:wrap.near".to_string(),
             amount: 1_000,
         };
-        let msg = build(&mv, &ctx()).unwrap();
+        let msg = build(&mv, &ctx()).unwrap().into_message();
         assert_eq!(msg.promise.receiver_id, "intents.near");
         assert_eq!(
             args(&msg),
@@ -268,7 +331,7 @@ mod tests {
             to: "bob.near".to_string(),
             amount: 1_000,
         };
-        let msg = build(&mv, &ctx()).unwrap();
+        let msg = build(&mv, &ctx()).unwrap().into_message();
         assert_eq!(msg.promise.receiver_id, "intents.near");
         assert_eq!(args(&msg), r#"{"token":"wrap.near","receiver_id":"bob.near","amount":"1000"}"#);
         assert!(matches!(
@@ -331,6 +394,25 @@ mod tests {
         }
     }
 
+    /// A chain has one text, the one the wallet contract compares with its
+    /// own, and no other text is a chain. The request carries that text.
+    #[test]
+    fn a_chain_is_mainnet_or_testnet() {
+        for chain in [Chain::Mainnet, Chain::Testnet] {
+            assert_eq!(Chain::parse(chain.as_str()), Some(chain));
+            let built = build(
+                &Move::NearTransfer { to: "bob.near".to_string(), amount: 5 },
+                &Context { chain, ..ctx() },
+            )
+            .unwrap();
+            assert_eq!(built.message().chain_id, chain.as_str());
+        }
+        assert_eq!((Chain::Mainnet.as_str(), Chain::Testnet.as_str()), ("mainnet", "testnet"));
+        for refused in ["", "Mainnet", "MAINNET", " mainnet", "mainnet ", "main", "localnet", "near"] {
+            assert_eq!(Chain::parse(refused), None, "{refused:?}");
+        }
+    }
+
     /// The Intents contract is the receiver of a move inside Intents and is
     /// never the wallet contract.
     #[test]
@@ -366,7 +448,7 @@ mod tests {
         let ctx = ctx();
         for mv in &moves {
             every_move(mv);
-            let msg = build(mv, &ctx).unwrap();
+            let msg = build(mv, &ctx).unwrap().into_message();
             let b = msg.to_borsh();
             let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
             let str_end = |at: usize| at + 4 + u32_at(at) as usize;

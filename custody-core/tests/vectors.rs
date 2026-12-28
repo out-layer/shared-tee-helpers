@@ -6,13 +6,13 @@
 use outlayer_custody::{
     agent_request::{AgentRequest, OPERATION_METHOD, OPERATION_PATH},
     deterministic::{deterministic_account, state_bytes, state_init_bytes},
-    halves::{proof, sign_half, KeyHashPair, Role, DETERMINISTIC},
+    halves::{proof, sign_agent_half, sign_tee_half, KeyHashPair, DETERMINISTIC},
     keys::{
         agent_key, agent_key_message, agent_key_seed, key, key_hash, public_key, tee_key, tee_key_seed,
         AGENT_KEY_NONCE, AGENT_KEY_RECIPIENT,
     },
     message::RequestMessage,
-    moves::{build, Context, Move},
+    moves::{build, Chain, Context, Move},
     nep413,
     seal::{self, OwnerSignature},
     standard::{KeyRoot, WalletStandard},
@@ -55,7 +55,7 @@ fn held(name: &str, made: &Value) {
 
 fn ctx(nonce: u32) -> Context {
     Context {
-        chain_id: "mainnet".to_string(),
+        chain: Chain::Mainnet,
         wallet_contract: "trader.alice.near".to_string(),
         intents_contract: "intents.near".to_string(),
         nonce,
@@ -100,13 +100,14 @@ fn messages() {
         .into_iter()
         .enumerate()
         .map(|(i, (name, mv))| {
-            let msg: RequestMessage = build(&mv, &ctx(i as u32)).unwrap();
+            let built = build(&mv, &ctx(i as u32)).unwrap();
+            let msg: &RequestMessage = built.message();
             let (a, e) = (
-                sign_half(Role::Agent, &agent, &msg, &DETERMINISTIC),
-                sign_half(Role::Tee, &tee, &msg, &DETERMINISTIC),
+                sign_agent_half(&agent, msg, &DETERMINISTIC),
+                sign_tee_half(&tee, &built, &DETERMINISTIC),
             );
             let both = proof(&a, &e);
-            assert!(pair.verify(&msg, &both));
+            assert!(pair.verify(msg, &both));
             json!({
                 "name": name,
                 "message": msg,

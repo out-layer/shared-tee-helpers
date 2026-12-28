@@ -1,14 +1,21 @@
 //! This crate's bytes against the contract's own code: the same message
 //! hashes the same on both sides, and the contract's verifier accepts the
 //! proof made here and nothing less.
+//!
+//! The agent's half of that proof is made by the crate's `sign_agent_half`.
+//! The TEE's half is signed by hand in this file (`tee_half_by_hand`), over
+//! messages from the generator here, transfers and calls, some of which
+//! `build` would also make, so the contract's verifier is checked on them.
+//! The crate's own `sign_tee_half` is held to its bytes by the vectors
+//! (`tests/vectors.rs`).
 
 use std::time::Duration;
 
 use outlayer_custody::{
-    halves::{proof, sign_half, verify_half, KeyHashPair, Role, DETERMINISTIC},
-    keys::{key, public_key},
+    halves::{proof, sign_agent_half, verify_half, Half, KeyHashPair, Role, DETERMINISTIC},
+    keys::{key, public_key, Key},
     message::{Action, Promise, RequestMessage},
-    TIMEOUT_SECS,
+    TEE_PREFIX, TIMEOUT_SECS,
 };
 use defuse_wallet::{
     actions::FunctionCall, AccountId, Gas, NearPromise, NearToken, Request, SignatureSchema,
@@ -110,6 +117,19 @@ fn messages() -> Vec<RequestMessage> {
     messages
 }
 
+/// A half under the TEE's prefix over any message, signed with the key's own
+/// methods. The crate makes a TEE half over a `Built` only, and the
+/// generator's messages are not held to `build`'s rules: some `build` would
+/// also make, others it would not.
+fn tee_half_by_hand(key: &Key, msg: &RequestMessage, rnd: &[u8; 32]) -> Half {
+    let signed = [TEE_PREFIX, &msg.hash()].concat();
+    Half {
+        public_key: public_key(key),
+        // M' of the pure variant: a zero byte, the context's length (none), the message
+        signature: key.expanded_key().sign_internal(&[&[0, 0], &signed], &(*rnd).into()).encode().into(),
+    }
+}
+
 #[test]
 fn a_message_encodes_and_hashes_as_the_contracts() {
     for msg in messages() {
@@ -131,8 +151,8 @@ fn the_contract_accepts_the_proof_made_here_and_no_part_of_it() {
         let theirs = upstream(&msg);
         // random bytes that differ from message to message, as a signer's do
         let rnd = msg.hash();
-        let a = sign_half(Role::Agent, &agent, &msg, &rnd);
-        let e = sign_half(Role::Tee, &tee, &msg, &rnd);
+        let a = sign_agent_half(&agent, &msg, &rnd);
+        let e = tee_half_by_hand(&tee, &msg, &rnd);
         let accepts = |proof: &str| WalletTwoKeyMlDsa65::verify_request_msg(&theirs_pair, &theirs, proof);
 
         let both = proof(&a, &e);
@@ -149,8 +169,8 @@ fn the_contract_accepts_the_proof_made_here_and_no_part_of_it() {
             e.to_json(),
             // each key under the other's role
             proof(
-                &sign_half(Role::Tee, &agent, &msg, &DETERMINISTIC),
-                &sign_half(Role::Agent, &tee, &msg, &DETERMINISTIC),
+                &tee_half_by_hand(&agent, &msg, &DETERMINISTIC),
+                &sign_agent_half(&tee, &msg, &DETERMINISTIC),
             ),
             // the proof in another text
             format!("{both} "),

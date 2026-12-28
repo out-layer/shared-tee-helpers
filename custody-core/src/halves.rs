@@ -6,6 +6,18 @@
 //! hash read from the chain: every function here that verifies takes the
 //! hash. No function here signs a bare hash: a half is made over a
 //! [`RequestMessage`], so the one who signs has the message.
+//!
+//! The two roles sign through two functions. The agent's half
+//! ([`sign_agent_half`]) is over a message the agent holds. The TEE's half
+//! ([`sign_tee_half`]) is over a [`Built`] and nothing else: a [`Built`]
+//! comes only from [`build`](crate::moves::build), so no public function of
+//! this crate puts the TEE's prefix and a key under a message [`build`] did
+//! not make. What [`build`] checks is what the TEE's half is known to be
+//! over: one promise to another account, never to the wallet contract
+//! itself, with account ids, method and gas within their rules, and a
+//! transfer of an amount that is not zero. That the request is for the
+//! operation a policy judged is not in the type: it is the code of the one
+//! who calls [`build`] and then signs.
 
 use std::fmt;
 
@@ -14,6 +26,7 @@ use ml_dsa::{signature::Verifier, MlDsa65, Signature, VerifyingKey};
 use crate::{
     keys::{key_hash, public_key, Key, PUBLIC_KEY_LEN, SIGNATURE_LEN},
     message::RequestMessage,
+    moves::Built,
     text, AGENT_PREFIX, TEE_PREFIX,
 };
 
@@ -137,8 +150,75 @@ mod serde_impl {
 }
 
 /// The half of `role` over `msg`, with `rnd` as the signature's randomness.
-pub fn sign_half(role: Role, key: &Key, msg: &RequestMessage, rnd: &[u8; 32]) -> Half {
+fn half(role: Role, key: &Key, msg: &RequestMessage, rnd: &[u8; 32]) -> Half {
     Half { public_key: public_key(key), signature: sign(key, &signed_bytes(role, &msg.hash()), rnd) }
+}
+
+/// The TEE's half over a request [`build`](crate::moves::build) made, with
+/// `rnd` as the signature's randomness.
+///
+/// ```
+/// use outlayer_custody::{
+///     halves::{sign_tee_half, DETERMINISTIC},
+///     keys::key,
+///     moves::{build, Chain, Context, Move},
+/// };
+///
+/// let built = build(
+///     &Move::NearTransfer { to: "bob.near".to_string(), amount: 1 },
+///     &Context {
+///         chain: Chain::Mainnet,
+///         wallet_contract: "trader.alice.near".to_string(),
+///         intents_contract: "intents.near".to_string(),
+///         nonce: 0,
+///         created_at_ns: 1_800_000_000_000_000_000,
+///     },
+/// )
+/// .unwrap();
+/// sign_tee_half(&key(&[2; 32]), &built, &DETERMINISTIC);
+/// ```
+///
+/// It takes a [`Built`] and no message: a [`RequestMessage`] is not one.
+///
+/// ```compile_fail
+/// use outlayer_custody::{
+///     halves::{sign_tee_half, DETERMINISTIC},
+///     keys::key,
+///     message::RequestMessage,
+/// };
+///
+/// fn tee_half_over(msg: &RequestMessage) {
+///     sign_tee_half(&key(&[2; 32]), msg, &DETERMINISTIC);
+/// }
+/// ```
+///
+/// A [`Built`] is not written around a message outside the module that
+/// builds it:
+///
+/// ```compile_fail
+/// use outlayer_custody::{message::RequestMessage, moves::Built};
+///
+/// fn wrap(msg: RequestMessage) -> Built {
+///     Built(msg)
+/// }
+/// ```
+///
+/// and it is not read from bytes:
+///
+/// ```compile_fail
+/// use outlayer_custody::moves::Built;
+///
+/// fn read(text: &str) -> Built {
+///     serde_json::from_str(text).unwrap()
+/// }
+/// ```
+pub fn sign_tee_half(key: &Key, built: &Built, rnd: &[u8; 32]) -> Half {
+    half(Role::Tee, key, built.message(), rnd)
+}
+
+/// The agent's half over `msg`, with `rnd` as the signature's randomness.
+pub fn sign_agent_half(key: &Key, msg: &RequestMessage, rnd: &[u8; 32]) -> Half {
+    half(Role::Agent, key, msg, rnd)
 }
 
 fn verify_half_over_hash(role: Role, key_hash_on_chain: &[u8; 32], hash: &[u8; 32], half: &Half) -> bool {
@@ -226,7 +306,10 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::keys::key;
+    use crate::{
+        keys::key,
+        moves::{build, Chain, Context, Move},
+    };
 
     const VECTORS: &str = include_str!("../vectors/proofs.json");
 
@@ -241,6 +324,23 @@ mod tests {
         }
     }
 
+    /// [`a_message`], as `build` makes it.
+    fn a_built() -> Built {
+        let built = build(
+            &Move::NearTransfer { to: "bob.near".to_string(), amount: 1 },
+            &Context {
+                chain: Chain::Mainnet,
+                wallet_contract: "trader.alice.near".to_string(),
+                intents_contract: "intents.near".to_string(),
+                nonce: 0,
+                created_at_ns: 1_800_000_000_000_000_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(built.message(), &a_message());
+        built
+    }
+
     #[derive(Deserialize)]
     struct Vectors {
         agent_prefix: String,
@@ -250,12 +350,12 @@ mod tests {
         hash: String,
         other_hash: String,
         public_key: String,
-        built: Vec<Built>,
+        built: Vec<ProofVector>,
         texts: Vec<Text>,
     }
 
     #[derive(Deserialize)]
-    struct Built {
+    struct ProofVector {
         name: String,
         agent: Spec,
         tee: Spec,
@@ -346,14 +446,14 @@ mod tests {
     fn a_half_is_held_to_the_hash_on_chain() {
         let (agent, stranger) = (key(&[1; 32]), key(&[2; 32]));
         let msg = a_message();
-        let half = sign_half(Role::Agent, &agent, &msg, &DETERMINISTIC);
+        let half = sign_agent_half(&agent, &msg, &DETERMINISTIC);
         let on_chain = key_hash(&public_key(&agent));
 
         assert!(verify_half(Role::Agent, &on_chain, &msg, &half));
         // the other role's prefix
         assert!(!verify_half(Role::Tee, &on_chain, &msg, &half));
         // a half that verifies under the key it carries, which is not the one on chain
-        let strangers = sign_half(Role::Agent, &stranger, &msg, &DETERMINISTIC);
+        let strangers = sign_agent_half(&stranger, &msg, &DETERMINISTIC);
         assert!(verify(&strangers.public_key, &signed_bytes(Role::Agent, &msg.hash()), &strangers.signature));
         assert!(!verify_half(Role::Agent, &on_chain, &msg, &strangers));
         // the right key with another's signature
@@ -368,8 +468,8 @@ mod tests {
         let msg = a_message();
         let on_chain = key_hash(&public_key(&agent));
         let (a, b) = (
-            sign_half(Role::Agent, &agent, &msg, &DETERMINISTIC),
-            sign_half(Role::Agent, &agent, &msg, &[7; 32]),
+            sign_agent_half(&agent, &msg, &DETERMINISTIC),
+            sign_agent_half(&agent, &msg, &[7; 32]),
         );
         assert_ne!(a.signature, b.signature);
         assert!(verify_half(Role::Agent, &on_chain, &msg, &a));
@@ -379,10 +479,10 @@ mod tests {
     #[test]
     fn a_half_and_a_proof_have_one_text() {
         let (agent, tee) = (key(&[1; 32]), key(&[2; 32]));
-        let msg = a_message();
+        let built = a_built();
         let (a, e) = (
-            sign_half(Role::Agent, &agent, &msg, &DETERMINISTIC),
-            sign_half(Role::Tee, &tee, &msg, &DETERMINISTIC),
+            sign_agent_half(&agent, built.message(), &DETERMINISTIC),
+            sign_tee_half(&tee, &built, &DETERMINISTIC),
         );
 
         let text = a.to_json();
@@ -413,15 +513,16 @@ mod tests {
     #[test]
     fn a_pair_of_equal_hashes_accepts_nothing() {
         let one = key(&[1; 32]);
-        let msg = a_message();
+        let built = a_built();
+        let msg = built.message();
         let hash = key_hash(&public_key(&one));
         let both = proof(
-            &sign_half(Role::Agent, &one, &msg, &DETERMINISTIC),
-            &sign_half(Role::Tee, &one, &msg, &DETERMINISTIC),
+            &sign_agent_half(&one, msg, &DETERMINISTIC),
+            &sign_tee_half(&one, &built, &DETERMINISTIC),
         );
-        assert!(verify_half(Role::Agent, &hash, &msg, &parse_proof(&both).unwrap().0));
-        assert!(verify_half(Role::Tee, &hash, &msg, &parse_proof(&both).unwrap().1));
-        assert!(!KeyHashPair { agent: hash, tee: hash }.verify(&msg, &both));
+        assert!(verify_half(Role::Agent, &hash, msg, &parse_proof(&both).unwrap().0));
+        assert!(verify_half(Role::Tee, &hash, msg, &parse_proof(&both).unwrap().1));
+        assert!(!KeyHashPair { agent: hash, tee: hash }.verify(msg, &both));
     }
 
     #[test]
